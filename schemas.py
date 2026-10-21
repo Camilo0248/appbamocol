@@ -128,3 +128,33 @@ class OrdenResponse(OrdenBase):
     id: int
     class Config:
         from_attributes = True
+
+
+class LoginRequest(BaseModel):
+    identificador: str # Puede ser el username o el correo
+    password: str
+
+class RecuperarRequest(BaseModel):
+    correo: str
+
+class CambiarPasswordRequest(BaseModel):
+    password_actual: str
+    password_nueva: str
+
+class UsuarioCreate(BaseModel):
+    username: str
+    nombre_completo: str
+    correo: str
+    password: str
+    rol: str = "OPERACIONES"
+
+class UsuarioResponse(BaseModel):
+    id: int
+    username: str
+    nombre_completo: str
+    correo: str
+    rol: str
+    activo: bool
+
+    class Config:
+        from_attributes = True

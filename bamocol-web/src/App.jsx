@@ -1,23 +1,68 @@
 import { useState, useEffect } from 'react'
+import Select from 'react-select'
 import './index.css'
 
+const API_BASE = 'http://127.0.0.1:8000'
+
 function App() {
+  // --- Estado de Sesión y Autenticación ---
+  const [usuarioActivo, setUsuarioActivo] = useState(() => {
+    const guardado = localStorage.getItem('bamocol_user')
+    return guardado ? JSON.parse(guardado) : null
+  })
+  const [modoRecuperacion, setModoRecuperacion] = useState(false)
+  const [loginForm, setLoginForm] = useState({ identificador: '', password: '' })
+  const [correoRecuperar, setCorreoRecuperar] = useState('')
+  const [procesandoAuth, setProcesandoAuth] = useState(false)
+
   const [vistaActual, setVistaActual] = useState('ordenes')
-  
+
+  // --- Estado para Modal Moderno Centrado (Reemplaza alert y window.confirm) ---
+  const [modal, setModal] = useState({
+    abierto: false,
+    tipo: 'exito', // 'exito', 'error', 'confirmar'
+    titulo: '',
+    mensaje: '',
+    onConfirmar: null
+  })
+
+  const mostrarNotificacion = (titulo, mensaje, tipo = 'exito') => {
+    setModal({ abierto: true, tipo, titulo, mensaje, onConfirmar: null })
+  }
+
+  const pedirConfirmacion = (titulo, mensaje, accionConfirmada) => {
+    setModal({
+      abierto: true,
+      tipo: 'confirmar',
+      titulo,
+      mensaje,
+      onConfirmar: accionConfirmada
+    })
+  }
+
+  const cerrarModal = () => {
+    setModal({ abierto: false, tipo: 'exito', titulo: '', mensaje: '', onConfirmar: null })
+  }
+
   // Estados para Órdenes y Remisiones
   const [ordenes, setOrdenes] = useState([])
   const [remisiones, setRemisiones] = useState([])
   const [cargandoOrdenes, setCargandoOrdenes] = useState(false)
   const [importandoExcel, setImportandoExcel] = useState(false)
-  const [busquedaRM, setBusquedaRM] = useState('') // Barra de búsqueda
+  const [busquedaRM, setBusquedaRM] = useState('')
+  const [fechaDesde, setFechaDesde] = useState('')
+  const [fechaHasta, setFechaHasta] = useState('')
+  const [ordenEditandoId, setOrdenEditandoId] = useState(null)
 
   const [nuevaOrden, setNuevaOrden] = useState({
-    fecha: '', linea_servicio: 'Aseo Sanitario', cliente_nombre: '', sitio: '', direccion: '', vehiculo_placa: '', cantidad_unidades: 1
+    numero_rm: '', fecha: '', linea_servicio: 'Aseo Sanitario', cliente_nombre: '', sitio: '', direccion: '', vehiculo_placa: '', cantidad_unidades: 1
   })
 
-  // Estados para Clientes
+  // Estados para Clientes y Edición
   const [clientes, setClientes] = useState([])
   const [cargandoClientes, setCargandoClientes] = useState(false)
+  const [busquedaCliente, setBusquedaCliente] = useState('')
+  const [clienteEditandoId, setClienteEditandoId] = useState(null)
   const [nuevoCliente, setNuevoCliente] = useState({
     nombre: '', nit: '', correo: '', telefono: '', direccion: '', nombre_comercial: '', correo_comercial: ''
   })
@@ -29,217 +74,704 @@ function App() {
     placa: '', sucursal: 'CALI', marca: '', linea_vehiculo: '', tipo: 'Bañero', capacidad_desechos_m3: 0, capacidad_agua_m3: 0
   })
 
-  // Carga inicial
+  // Estados para Gestión de Usuarios (Rol ADMIN) y Cambio de Clave
+  const [usuarios, setUsuarios] = useState([])
+  const [nuevoUsuario, setNuevoUsuario] = useState({
+    username: '', nombre_completo: '', correo: '', password: '', rol: 'OPERACIONES'
+  })
+  const [cambioClave, setCambioClave] = useState({ password_actual: '', password_nueva: '' })
+
   useEffect(() => {
+    if (!usuarioActivo) return
     if (vistaActual === 'ordenes') cargarTableroPrincipal()
     if (vistaActual === 'clientes') cargarClientes()
     if (vistaActual === 'vehiculos') cargarVehiculos()
-  }, [vistaActual])
+    if (vistaActual === 'usuarios' && usuarioActivo.rol === 'ADMIN') cargarUsuarios()
+  }, [vistaActual, usuarioActivo])
+
+  // --- Funciones de Login y Recuperación ---
+  const manejarLogin = (e) => {
+    e.preventDefault()
+    setProcesandoAuth(true)
+    fetch(`${API_BASE}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(loginForm)
+    })
+      .then(async res => {
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.detail || "Error al iniciar sesión")
+        return data
+      })
+      .then(user => {
+        localStorage.setItem('bamocol_user', JSON.stringify(user))
+        setUsuarioActivo(user)
+        setLoginForm({ identificador: '', password: '' })
+      })
+      .catch(err => mostrarNotificacion("Acceso Denegado", err.message, "error"))
+      .finally(() => setProcesandoAuth(false))
+  }
+
+  const manejarRecuperacion = (e) => {
+    e.preventDefault()
+    setProcesandoAuth(true)
+    fetch(`${API_BASE}/api/auth/recuperar`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ correo: correoRecuperar })
+    })
+      .then(async res => {
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.detail || "No se pudo procesar la solicitud")
+        mostrarNotificacion("Recuperación Enviada", data.mensaje, "exito")
+        setModoRecuperacion(false)
+        setCorreoRecuperar('')
+      })
+      .catch(err => mostrarNotificacion("Error de Recuperación", err.message, "error"))
+      .finally(() => setProcesandoAuth(false))
+  }
+
+  const cerrarSesion = () => {
+    localStorage.removeItem('bamocol_user')
+    setUsuarioActivo(null)
+    setVistaActual('ordenes')
+  }
 
   const cargarTableroPrincipal = async () => {
     setCargandoOrdenes(true)
     try {
       const [resRem, resOrd, resCli, resVeh] = await Promise.all([
-        fetch('http://127.0.0.1:8000/api/remisiones').then(r => r.ok ? r.json() : []),
-        fetch('http://127.0.0.1:8000/api/ordenes').then(r => r.ok ? r.json() : []),
-        fetch('http://127.0.0.1:8000/api/clientes').then(r => r.ok ? r.json() : []),
-        fetch('http://127.0.0.1:8000/api/vehiculos').then(r => r.ok ? r.json() : [])
+        fetch(`${API_BASE}/api/remisiones`).then(r => r.ok ? r.json() : []),
+        fetch(`${API_BASE}/api/ordenes`).then(r => r.ok ? r.json() : []),
+        fetch(`${API_BASE}/api/clientes`).then(r => r.ok ? r.json() : []),
+        fetch(`${API_BASE}/api/vehiculos`).then(r => r.ok ? r.json() : [])
       ])
       setRemisiones(Array.isArray(resRem) ? resRem : [])
       setOrdenes(Array.isArray(resOrd) ? resOrd : [])
       setClientes(Array.isArray(resCli) ? resCli : [])
       setVehiculos(Array.isArray(resVeh) ? resVeh : [])
     } catch (e) {
-      console.error("Error cargando tablero principal:", e)
+      console.error("Error cargando tablero:", e)
     }
     setCargandoOrdenes(false)
   }
 
   const cargarClientes = () => {
     setCargandoClientes(true)
-    fetch('http://127.0.0.1:8000/api/clientes').then(r => r.json()).then(data => { setClientes(Array.isArray(data) ? data : []); setCargandoClientes(false) })
+    fetch(`${API_BASE}/api/clientes`).then(r => r.json()).then(data => {
+      setClientes(Array.isArray(data) ? data : [])
+      setCargandoClientes(false)
+    })
   }
 
   const cargarVehiculos = () => {
     setCargandoVehiculos(true)
-    fetch('http://127.0.0.1:8000/api/vehiculos').then(r => r.json()).then(data => { setVehiculos(Array.isArray(data) ? data : []); setCargandoVehiculos(false) })
+    fetch(`${API_BASE}/api/vehiculos`).then(r => r.json()).then(data => {
+      setVehiculos(Array.isArray(data) ? data : [])
+      setCargandoVehiculos(false)
+    })
   }
 
-  // Lógica Excel y Órdenes
-  const manejarImportacionExcel = (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    setImportandoExcel(true)
-    const formData = new FormData();
-    formData.append("file", file);
+  const cargarUsuarios = () => {
+    fetch(`${API_BASE}/api/usuarios`).then(r => r.json()).then(data => {
+      setUsuarios(Array.isArray(data) ? data : [])
+    })
+  }
 
-    fetch('http://127.0.0.1:8000/api/ordenes/importar', { method: 'POST', body: formData })
-    .then(async res => {
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.detail)
-      alert(data.mensaje)
-      cargarTableroPrincipal()
-    }).catch(err => alert("Error: " + err.message))
-    .finally(() => { setImportandoExcel(false); e.target.value = "" })
+  const manejarImportacionExcel = (e) => {
+    const file = e.target.files[0]
+    if (!file) return
+    setImportandoExcel(true)
+    const formData = new FormData()
+    formData.append("file", file)
+
+    fetch(`${API_BASE}/api/ordenes/importar`, { method: 'POST', body: formData })
+      .then(async res => {
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.detail)
+        mostrarNotificacion("Importación Siesa Exitosa", data.mensaje, "exito")
+        cargarTableroPrincipal()
+      })
+      .catch(err => mostrarNotificacion("Error al Importar Excel", err.message, "error"))
+      .finally(() => { setImportandoExcel(false); e.target.value = "" })
   }
 
   const manejarEnvioOrdenManual = (e) => {
     e.preventDefault()
-    fetch('http://127.0.0.1:8000/api/ordenes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nuevaOrden) })
-    .then(async res => { if (!res.ok) throw new Error("Error al guardar"); return res.json() })
-    .then(() => { 
-      alert("¡Ruta manual programada!")
-      setNuevaOrden({ fecha: '', linea_servicio: 'Aseo Sanitario', cliente_nombre: '', sitio: '', direccion: '', vehiculo_placa: '', cantidad_unidades: 1 })
-      cargarTableroPrincipal() 
-    }).catch(err => alert("Error: " + err.message))
+    if (!nuevaOrden.cliente_nombre) {
+      mostrarNotificacion("Falta Cliente", "Por favor busca y selecciona un cliente para programar la ruta.", "error")
+      return
+    }
+    const url = ordenEditandoId ? `${API_BASE}/api/ordenes/${ordenEditandoId}` : `${API_BASE}/api/ordenes`
+    const metodo = ordenEditandoId ? 'PUT' : 'POST'
+
+    fetch(url, {
+      method: metodo,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(nuevaOrden)
+    })
+      .then(async res => {
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.detail || "Error al guardar")
+        return data
+      })
+      .then((ordenProcesada) => {
+        mostrarNotificacion(
+          ordenEditandoId ? "Orden Actualizada" : "Ruta Programada",
+          ordenEditandoId
+            ? `Los cambios en la remisión ${ordenProcesada.numero_rm} fueron guardados exitosamente.`
+            : `La ruta manual ${ordenProcesada.numero_rm} ha sido asignada al vehículo ${ordenProcesada.vehiculo_placa}.`,
+          "exito"
+        )
+        cancelarEdicionOrden()
+        cargarTableroPrincipal()
+      })
+      .catch(err => mostrarNotificacion("No se pudo guardar", err.message, "error"))
   }
 
-  const anularOrden = (id) => {
-    if (window.confirm("¿Está seguro de anular esta remisión? El RM quedará quemado permanentemente.")) {
-      fetch(`http://127.0.0.1:8000/api/ordenes/${id}/anular`, { method: 'PUT' })
-      .then(async res => { if (!res.ok) throw new Error("Error anulando"); return res.json() })
-      .then(data => { alert(data.mensaje); cargarTableroPrincipal() })
-      .catch(err => alert("Error: " + err.message))
-    }
+  const iniciarEdicionOrden = (ord) => {
+    setOrdenEditandoId(ord.id)
+    setNuevaOrden({
+      numero_rm: ord.numero_rm || '',
+      fecha: ord.fecha || '',
+      linea_servicio: ord.linea_servicio || 'Aseo Sanitario',
+      cliente_nombre: ord.cliente_nombre || '',
+      sitio: ord.sitio || '',
+      direccion: ord.direccion || '',
+      vehiculo_placa: ord.vehiculo_placa || '',
+      cantidad_unidades: ord.cantidad_unidades || 1
+    })
+  }
+
+  const cancelarEdicionOrden = () => {
+    setOrdenEditandoId(null)
+    setNuevaOrden({ numero_rm: '', fecha: '', linea_servicio: 'Aseo Sanitario', cliente_nombre: '', sitio: '', direccion: '', vehiculo_placa: '', cantidad_unidades: 1 })
+  }
+
+  const anularOrden = (id, numRm) => {
+    pedirConfirmacion(
+      `¿Anular Remisión ${numRm || ''}?`,
+      "El número de RM quedará quemado permanentemente en el sistema para respetar el consecutivo oficial de Siesa.",
+      () => {
+        fetch(`${API_BASE}/api/ordenes/${id}/anular`, { method: 'PUT' })
+          .then(async res => { if (!res.ok) throw new Error("Error anulando la orden"); return res.json() })
+          .then(data => {
+            mostrarNotificacion("Remisión Anulada", data.mensaje, "exito")
+            cargarTableroPrincipal()
+          })
+          .catch(err => mostrarNotificacion("Error", err.message, "error"))
+      }
+    )
+  }
+
+  const reenviarCorreo = (numeroRm) => {
+    fetch(`${API_BASE}/api/remisiones/${numeroRm}/reenviar_correo`, { method: 'POST' })
+      .then(async res => {
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.detail || "No se pudo reenviar")
+        mostrarNotificacion("Enviando Correo", data.mensaje, "exito")
+      })
+      .catch(err => mostrarNotificacion("Error de Envío", err.message, "error"))
+  }
+
+  const descargarExcelConciliacion = () => {
+    const params = new URLSearchParams()
+    if (fechaDesde) params.append("fecha_desde", fechaDesde)
+    if (fechaHasta) params.append("fecha_hasta", fechaHasta)
+    window.open(`${API_BASE}/api/remisiones/exportar_excel?${params.toString()}`, '_blank')
   }
 
   const alSeleccionarCliente = (nombreCliente) => {
-    const c = clientes.find(c => c.nombre === nombreCliente)
-    setNuevaOrden({ ...nuevaOrden, cliente_nombre: nombreCliente, direccion: c ? c.direccion : '' })
+    const c = clientes.find(cli => cli.nombre === nombreCliente)
+    setNuevaOrden({ ...nuevaOrden, cliente_nombre: nombreCliente, direccion: c ? (c.direccion || '') : '' })
   }
 
   const manejarEnvioCliente = (e) => {
     e.preventDefault()
-    fetch('http://127.0.0.1:8000/api/clientes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nuevoCliente) })
-    .then(async res => { if (!res.ok) throw new Error("Error guardando cliente"); return res.json() })
-    .then(() => { alert("¡Cliente guardado!"); setNuevoCliente({ nombre: '', nit: '', correo: '', telefono: '', direccion: '', nombre_comercial: '', correo_comercial: '' }); cargarClientes() })
-    .catch(err => alert("Error: " + err.message))
+    const url = clienteEditandoId ? `${API_BASE}/api/clientes/${clienteEditandoId}` : `${API_BASE}/api/clientes`
+    const metodo = clienteEditandoId ? 'PUT' : 'POST'
+
+    fetch(url, {
+      method: metodo,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(nuevoCliente)
+    })
+      .then(async res => {
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.detail || "Error guardando cliente")
+        return data
+      })
+      .then(() => {
+        mostrarNotificacion(
+          clienteEditandoId ? "Cliente Actualizado" : "Cliente Registrado",
+          clienteEditandoId ? "Los datos de contacto y correos del cliente fueron actualizados." : "El cliente fue agregado al directorio corporativo.",
+          "exito"
+        )
+        cancelarEdicionCliente()
+        cargarClientes()
+      })
+      .catch(err => mostrarNotificacion("Error", err.message, "error"))
+  }
+
+  const iniciarEdicionCliente = (cli) => {
+    setClienteEditandoId(cli.id)
+    setNuevoCliente({
+      nombre: cli.nombre || '',
+      nit: cli.nit || '',
+      correo: cli.correo || '',
+      telefono: cli.telefono || '',
+      direccion: cli.direccion || '',
+      nombre_comercial: cli.nombre_comercial || '',
+      correo_comercial: cli.correo_comercial || ''
+    })
+  }
+
+  const cancelarEdicionCliente = () => {
+    setClienteEditandoId(null)
+    setNuevoCliente({ nombre: '', nit: '', correo: '', telefono: '', direccion: '', nombre_comercial: '', correo_comercial: '' })
   }
 
   const manejarEnvioVehiculo = (e) => {
     e.preventDefault()
-    fetch('http://127.0.0.1:8000/api/vehiculos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(nuevoVehiculo) })
-    .then(async res => { if (!res.ok) throw new Error("Error guardando vehículo"); return res.json() })
-    .then(() => { alert("¡Vehículo guardado!"); setNuevoVehiculo({ placa: '', sucursal: 'CALI', marca: '', linea_vehiculo: '', tipo: 'Bañero', capacidad_desechos_m3: 0, capacidad_agua_m3: 0 }); cargarVehiculos() })
-    .catch(err => alert("Error: " + err.message))
+    fetch(`${API_BASE}/api/vehiculos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(nuevoVehiculo)
+    })
+      .then(async res => { if (!res.ok) throw new Error("La placa ya está registrada o hubo un error."); return res.json() })
+      .then(() => {
+        mostrarNotificacion("Vehículo Registrado", `La placa ${nuevoVehiculo.placa} fue añadida a la flota de BAMOCOL.`, "exito")
+        setNuevoVehiculo({ placa: '', sucursal: 'CALI', marca: '', linea_vehiculo: '', tipo: 'Bañero', capacidad_desechos_m3: 0, capacidad_agua_m3: 0 })
+        cargarVehiculos()
+      })
+      .catch(err => mostrarNotificacion("Error", err.message, "error"))
   }
 
-  // --- Filtros de Búsqueda y Tablas ---
+  const manejarCrearUsuario = (e) => {
+    e.preventDefault()
+    fetch(`${API_BASE}/api/usuarios`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(nuevoUsuario)
+    })
+      .then(async res => {
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.detail || "Error creando usuario")
+        return data
+      })
+      .then((uCreado) => {
+        mostrarNotificacion("Usuario Creado", `Se habilitó el acceso para @${uCreado.username} con rol ${uCreado.rol}.`, "exito")
+        setNuevoUsuario({ username: '', nombre_completo: '', correo: '', password: '', rol: 'OPERACIONES' })
+        cargarUsuarios()
+      })
+      .catch(err => mostrarNotificacion("Error", err.message, "error"))
+  }
+
+  const eliminarUsuario = (id, username) => {
+    pedirConfirmacion(
+      `¿Eliminar usuario @${username}?`,
+      "Esta cuenta ya no podrá ingresar al panel administrativo de BAMOCOL.",
+      () => {
+        fetch(`${API_BASE}/api/usuarios/${id}`, { method: 'DELETE' })
+          .then(async res => {
+            const data = await res.json()
+            if (!res.ok) throw new Error(data.detail)
+            mostrarNotificacion("Usuario Eliminado", data.mensaje, "exito")
+            cargarUsuarios()
+          })
+          .catch(err => mostrarNotificacion("Error", err.message, "error"))
+      }
+    )
+  }
+
+  const manejarCambioClave = (e) => {
+    e.preventDefault()
+    fetch(`${API_BASE}/api/usuarios/${usuarioActivo.id}/cambiar_password`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cambioClave)
+    })
+      .then(async res => {
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.detail)
+        mostrarNotificacion("Contraseña Actualizada", data.mensaje, "exito")
+        setCambioClave({ password_actual: '', password_nueva: '' })
+      })
+      .catch(err => mostrarNotificacion("Error", err.message, "error"))
+  }
+
+  // --- Componente Modal Centrado ---
+  const renderizarModal = () => {
+    if (!modal.abierto) return null
+    const esAdvertencia = modal.tipo === 'error' || modal.tipo === 'confirmar'
+    const icono = modal.tipo === 'exito' ? '✅' : modal.tipo === 'confirmar' ? '⚠️' : '❌'
+
+    return (
+      <div className="modal-backdrop" onClick={cerrarModal}>
+        <div className={`modal-box ${esAdvertencia ? 'warn' : ''}`} onClick={e => e.stopPropagation()}>
+          <div className="modal-icon">{icono}</div>
+          <h3 className="modal-title">{modal.titulo}</h3>
+          <p className="modal-msg">{modal.mensaje}</p>
+          <div className="modal-actions">
+            {modal.tipo === 'confirmar' ? (
+              <>
+                <button className="btn sec sm" onClick={cerrarModal} style={{ minWidth: '120px' }}>
+                  Cancelar
+                </button>
+                <button
+                  className="btn sm"
+                  style={{ background: '#C2410C', minWidth: '140px' }}
+                  onClick={() => {
+                    const fn = modal.onConfirmar
+                    cerrarModal()
+                    if (fn) fn()
+                  }}
+                >
+                  Sí, Confirmar
+                </button>
+              </>
+            ) : (
+              <button className="btn sm" onClick={cerrarModal} style={{ minWidth: '150px' }}>
+                Entendido
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  // ================= PANTALLA DE LOGIN / RECUPERACIÓN =================
+  if (!usuarioActivo) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
+        {renderizarModal()}
+        <div className="card" style={{ maxWidth: '430px', width: '100%', padding: '28px' }}>
+          <div className="eyebrow">BAÑO MÓVIL DE COLOMBIA S.A.</div>
+          <h1 style={{ margin: '4px 0 6px 0', color: 'var(--accent)', fontSize: '26px' }}>BAMOCOL S.A.</h1>
+          <p className="muted small" style={{ marginBottom: '12px' }}>Aseo Industrial y Sanidad Portátil · Panel Administrativo</p>
+
+          {!modoRecuperacion ? (
+            <form onSubmit={manejarLogin} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <label className="field">
+                Usuario o Correo Electrónico
+                <input
+                  required
+                  placeholder="Ej: admin o correo@bamocol.com"
+                  value={loginForm.identificador}
+                  onChange={e => setLoginForm({ ...loginForm, identificador: e.target.value })}
+                />
+              </label>
+              <label className="field">
+                Contraseña
+                <input
+                  required
+                  type="password"
+                  placeholder="••••••••"
+                  value={loginForm.password}
+                  onChange={e => setLoginForm({ ...loginForm, password: e.target.value })}
+                />
+              </label>
+              <button className="btn block" type="submit" disabled={procesandoAuth} style={{ marginTop: '6px' }}>
+                {procesandoAuth ? 'Verificando...' : 'Ingresar al Sistema'}
+              </button>
+              <button
+                type="button"
+                className="btn sec sm"
+                onClick={() => setModoRecuperacion(true)}
+                style={{ border: 'none', fontSize: '13px' }}
+              >
+                🔑 ¿Olvidaste tu usuario o contraseña?
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={manejarRecuperacion} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div className="banner info small">
+                Ingresa tu correo registrado. Te enviaremos un correo recordándote tu <b>Nombre de Usuario</b> y una <b>Contraseña Temporal</b>.
+              </div>
+              <label className="field">
+                Correo Electrónico Registrado
+                <input
+                  required
+                  type="email"
+                  placeholder="tucorreo@bamocol.com"
+                  value={correoRecuperar}
+                  onChange={e => setCorreoRecuperar(e.target.value)}
+                />
+              </label>
+              <button className="btn block" type="submit" disabled={procesandoAuth}>
+                {procesandoAuth ? 'Enviando correo...' : '📧 Recuperar Usuario y Clave'}
+              </button>
+              <button type="button" className="btn sec sm" onClick={() => setModoRecuperacion(false)}>
+                Volver al inicio de sesión
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  const puedeEditarOperacion = usuarioActivo.rol === 'ADMIN' || usuarioActivo.rol === 'OPERACIONES'
   const termino = busquedaRM.toLowerCase()
-  
-  // Tabla Arriba: Programadas y Anuladas (oculta Cerradas) + Filtro
-  const ordenesPendientes = ordenes.filter(ord => 
-    ord.estado !== 'Cerrada' && 
-    (ord.numero_rm.toLowerCase().includes(termino) || ord.cliente_nombre.toLowerCase().includes(termino) || (ord.pedido_documento || '').toLowerCase().includes(termino))
+
+  const ordenesPendientes = ordenes.filter(ord =>
+    ord.estado !== 'Cerrada' &&
+    (ord.numero_rm.toLowerCase().includes(termino) ||
+     ord.cliente_nombre.toLowerCase().includes(termino) ||
+     (ord.vehiculo_placa || '').toLowerCase().includes(termino) ||
+     (ord.pedido_documento || '').toLowerCase().includes(termino))
   )
 
-  // Tabla Abajo: Historial de Remisiones (Cerradas en App Android) + Filtro
-  const historialRemisiones = remisiones.filter(rem => 
-    rem.numero_rm.toLowerCase().includes(termino) || rem.cliente.toLowerCase().includes(termino) || rem.vehiculo_placa.toLowerCase().includes(termino)
+  const historialRemisiones = remisiones.filter(rem => {
+    const coincideTexto =
+      rem.numero_rm.toLowerCase().includes(termino) ||
+      rem.cliente.toLowerCase().includes(termino) ||
+      (rem.vehiculo_placa || '').toLowerCase().includes(termino)
+
+    const fechaStr = rem.hora_final ? rem.hora_final.slice(0, 10) : ''
+    const cumpleDesde = !fechaDesde || fechaStr >= fechaDesde
+    const cumpleHasta = !fechaHasta || fechaStr <= fechaHasta
+    return coincideTexto && cumpleDesde && cumpleHasta
+  })
+
+  const clientesFiltrados = clientes.filter(cli =>
+    cli.nombre.toLowerCase().includes(busquedaCliente.toLowerCase()) ||
+    (cli.nit || '').toLowerCase().includes(busquedaCliente.toLowerCase())
   )
+
+  const opcionesClientes = clientes.map(c => ({
+    value: c.nombre,
+    label: c.nombre
+  }))
 
   return (
     <div className="shell">
+      {renderizarModal()}
+
       <aside className="aside">
-        <div className="eyebrow muted">Dirección de Operaciones</div>
-        <h1>Remisión digital BAMOCOL</h1>
-        <p>Panel de administración central para la gestión de rutas, clientes y servicios.</p>
+        <div className="eyebrow">Aseo Industrial y Sanidad Portátil</div>
+        <h1>BAMOCOL S.A.</h1>
+        <p>Sistema de Gestión de Rutas, Remisiones Digitales y Siesa ERP.</p>
         
         <div className="card">
-          <div className="lbl">Módulos Administrativos</div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-            <button className={`btn ${vistaActual === 'ordenes' ? '' : 'sec'} sm`} onClick={() => setVistaActual('ordenes')}>Rutas y Órdenes</button>
-            <button className={`btn ${vistaActual === 'clientes' ? '' : 'sec'} sm`} onClick={() => setVistaActual('clientes')}>Directorio de Clientes</button>
-            <button className={`btn ${vistaActual === 'vehiculos' ? '' : 'sec'} sm`} onClick={() => setVistaActual('vehiculos')}>Flota de Vehículos</button>
+          <div className="lbl">Sesión Activa</div>
+          <div>
+            <b>{usuarioActivo.nombre_completo}</b>
+            <div className="muted small" style={{ marginTop: '4px' }}>
+              @{usuarioActivo.username} · <span className="chip good">{usuarioActivo.rol}</span>
+            </div>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '6px' }}>
+            <button className={`btn ${vistaActual === 'ordenes' ? '' : 'sec'} sm`} onClick={() => setVistaActual('ordenes')}>📋 Rutas y Remisiones</button>
+            <button className={`btn ${vistaActual === 'clientes' ? '' : 'sec'} sm`} onClick={() => setVistaActual('clientes')}>🏢 Directorio de Clientes</button>
+            {puedeEditarOperacion && (
+              <button className={`btn ${vistaActual === 'vehiculos' ? '' : 'sec'} sm`} onClick={() => setVistaActual('vehiculos')}>🚛 Flota de Vehículos</button>
+            )}
+            {usuarioActivo.rol === 'ADMIN' && (
+              <button className={`btn ${vistaActual === 'usuarios' ? '' : 'sec'} sm`} onClick={() => setVistaActual('usuarios')}>👥 Usuarios y Roles</button>
+            )}
+            <button className={`btn ${vistaActual === 'cuenta' ? '' : 'sec'} sm`} onClick={() => setVistaActual('cuenta')}>🔒 Mi Cuenta / Clave</button>
+            <button className="btn sec sm" onClick={cerrarSesion} style={{ color: '#FB923C', borderColor: '#9A3412' }}>🚪 Cerrar Sesión</button>
           </div>
         </div>
-        <p className="small">Conectado a la API Local (FastAPI)</p>
       </aside>
 
       <main className="app">
         <header className="top">
           <div className="t">
-            <span className="e">Panel de Administración</span>
+            <span className="e">BAMOCOL S.A. · Rol: {usuarioActivo.rol}</span>
             <span className="h">
-              {vistaActual === 'ordenes' && 'Órdenes de Servicio (Programación)'}
+              {vistaActual === 'ordenes' && 'Órdenes de Servicio y Conciliación Siesa'}
               {vistaActual === 'clientes' && 'Gestión de Clientes Corporativos'}
               {vistaActual === 'vehiculos' && 'Asignación de Flota'}
+              {vistaActual === 'usuarios' && 'Administración de Usuarios y Roles'}
+              {vistaActual === 'cuenta' && 'Seguridad de Mi Cuenta'}
             </span>
           </div>
         </header>
 
-        <div className="body" style={{ overflowY: 'auto' }}>
+        <div className="body">
           
           {/* ================= MÓDULO DE ÓRDENES Y RUTAS ================= */}
           {vistaActual === 'ordenes' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               
-              {/* BARRA DE BÚSQUEDA */}
-              <div className="card" style={{ padding: '12px' }}>
-                <input 
-                  type="text" 
-                  placeholder="🔍 Buscar por N° RM, Pedido, Placa o Cliente..." 
-                  value={busquedaRM} 
-                  onChange={(e) => setBusquedaRM(e.target.value)} 
-                  className="field" 
-                  style={{ width: '100%', padding: '12px', fontSize: '15px' }} 
-                />
+              {/* FILTRO DE BÚSQUEDA Y EXPORTACIÓN EXCEL (RESPONSIVE SIN DESBORDARSE) */}
+              <div className="card">
+                <div className="filter-bar">
+                  <input 
+                    type="text" 
+                    className="search-input"
+                    placeholder="🔍 Buscar por N° RM, Pedido, Placa o Cliente..." 
+                    value={busquedaRM} 
+                    onChange={(e) => setBusquedaRM(e.target.value)} 
+                  />
+                  <div className="date-group">
+                    <input
+                      type="date"
+                      className="date-input"
+                      value={fechaDesde}
+                      onChange={e => setFechaDesde(e.target.value)}
+                      title="Fecha desde"
+                    />
+                    <input
+                      type="date"
+                      className="date-input"
+                      value={fechaHasta}
+                      onChange={e => setFechaHasta(e.target.value)}
+                      title="Fecha hasta"
+                    />
+                    <button className="btn sm" type="button" onClick={descargarExcelConciliacion} style={{ whiteSpace: 'nowrap' }}>
+                      📊 Exportar Excel Siesa
+                    </button>
+                  </div>
+                </div>
               </div>
 
-              {/* CONTROLES (IMPORTAR Y MANUAL) */}
-              <div className="grid2">
-                {/* BOTÓN IMPORTAR EXCEL */}
-                <div className="card" style={{ display: 'flex', justifyContent: 'center', alignItems: 'center' }}>
-                  <label className="btn" style={{ cursor: 'pointer', width: '100%', textAlign: 'center' }}>
-                    {importandoExcel ? 'Procesando Excel...' : '📂 Subir Excel Siesa'}
-                    <input type="file" accept=".xlsx, .xls" style={{ display: 'none' }} onChange={manejarImportacionExcel} disabled={importandoExcel} />
-                  </label>
-                </div>
-                
-                {/* FORMULARIO MANUAL */}
-                <div className="card">
-                   <div className="lbl">Programar Ruta Manual</div>
-                   <form onSubmit={manejarEnvioOrdenManual} style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                     <select required value={nuevaOrden.cliente_nombre} onChange={e => alSeleccionarCliente(e.target.value)} style={{ padding: '6px' }}>
-                        <option value="">Seleccione Cliente...</option>
-                        {clientes.map(c => <option key={c.id} value={c.nombre}>{c.nombre}</option>)}
-                      </select>
-                      <select required value={nuevaOrden.vehiculo_placa} onChange={e => setNuevaOrden({...nuevaOrden, vehiculo_placa: e.target.value})} style={{ padding: '6px' }}>
-                        <option value="">Vehículo asignado...</option>
-                        {vehiculos.map(v => <option key={v.placa} value={v.placa}>{v.placa}</option>)}
-                      </select>
-                      <div style={{display:'flex', gap:'6px'}}>
-                        <input type="date" required value={nuevaOrden.fecha} onChange={e => setNuevaOrden({...nuevaOrden, fecha: e.target.value})} style={{flex:1}} />
-                        <input type="number" min="1" placeholder="Baños" required value={nuevaOrden.cantidad_unidades} onChange={e => setNuevaOrden({...nuevaOrden, cantidad_unidades: parseInt(e.target.value)})} style={{width:'80px'}} />
+              {puedeEditarOperacion && (
+                <div className="grid2">
+                  {/* SUBIR EXCEL SIESA */}
+                  <div className="card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', gap: '8px' }}>
+                    <div className="lbl">Importación Masiva Siesa (Sanitario / Industrial)</div>
+                    <label className="btn" style={{ cursor: 'pointer', width: '100%', textAlign: 'center' }}>
+                      {importandoExcel ? 'Procesando Excel...' : '📂 Subir Excel Siesa (.xlsx)'}
+                      <input type="file" accept=".xlsx, .xls" style={{ display: 'none' }} onChange={manejarImportacionExcel} disabled={importandoExcel} />
+                    </label>
+                    <span className="muted small">Auto-registra clientes nuevos y detecta MT3, HRS, UND o Baños.</span>
+                  </div>
+                  
+                  {/* FORMULARIO MANUAL O EDICIÓN */}
+                  <div className="card" style={{ overflow: 'visible' }}>
+                    <div className="lbl">
+                      {ordenEditandoId ? `✏️ Editando / Reasignando ${nuevaOrden.numero_rm}` : 'Programar Ruta Manual'}
+                    </div>
+                    <form onSubmit={manejarEnvioOrdenManual} style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        <select 
+                          required 
+                          value={nuevaOrden.linea_servicio} 
+                          onChange={e => setNuevaOrden({...nuevaOrden, linea_servicio: e.target.value})} 
+                          style={{ flex: 1, fontWeight: '600' }}
+                        >
+                          <option value="Aseo Sanitario">🚽 Aseo Sanitario</option>
+                          <option value="Aseo Industrial">🏭 Aseo Industrial</option>
+                        </select>
+
+                        <input 
+                          type="text" 
+                          placeholder="RM Siesa (Ej: RM-00139900)" 
+                          value={nuevaOrden.numero_rm} 
+                          disabled={!!ordenEditandoId}
+                          onChange={e => setNuevaOrden({...nuevaOrden, numero_rm: e.target.value.toUpperCase()})} 
+                          style={{ flex: 1 }}
+                        />
                       </div>
-                      <button className="btn sec sm" type="submit">Programar Manual</button>
-                   </form>
+
+                      <Select 
+                        options={opcionesClientes}
+                        placeholder="Buscar y seleccionar cliente..."
+                        isSearchable={true}
+                        value={opcionesClientes.find(op => op.value === nuevaOrden.cliente_nombre) || null}
+                        onChange={(op) => alSeleccionarCliente(op ? op.value : '')}
+                        noOptionsMessage={() => "No se encontraron clientes"}
+                        styles={{
+                          control: (baseStyles) => ({
+                            ...baseStyles,
+                            backgroundColor: '#122118',
+                            borderColor: '#264030',
+                            borderRadius: '10px',
+                            color: 'white',
+                            minHeight: '40px'
+                          }),
+                          singleValue: (baseStyles) => ({ ...baseStyles, color: 'white' }),
+                          input: (baseStyles) => ({ ...baseStyles, color: 'white' }),
+                          menu: (baseStyles) => ({ ...baseStyles, backgroundColor: '#122118', zIndex: 9999 }),
+                          option: (baseStyles, state) => ({
+                            ...baseStyles,
+                            backgroundColor: state.isFocused ? '#0B5D2A' : '#122118',
+                            color: 'white'
+                          })
+                        }}
+                      />
+
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        <input 
+                          type="text" 
+                          placeholder="Dirección / Obra" 
+                          value={nuevaOrden.direccion} 
+                          onChange={e => setNuevaOrden({...nuevaOrden, direccion: e.target.value})} 
+                          style={{ flex: 2 }} 
+                        />
+                        <input 
+                          type="text" 
+                          placeholder="Placa (LFL553)" 
+                          required
+                          list="lista-placas"
+                          value={nuevaOrden.vehiculo_placa} 
+                          onChange={e => setNuevaOrden({...nuevaOrden, vehiculo_placa: e.target.value.toUpperCase()})} 
+                          style={{ flex: 1 }} 
+                        />
+                        <datalist id="lista-placas">
+                          {vehiculos.map(v => <option key={v.placa} value={v.placa} />)}
+                        </datalist>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        <input type="date" required value={nuevaOrden.fecha} onChange={e => setNuevaOrden({...nuevaOrden, fecha: e.target.value})} style={{ flex: 2 }} />
+                        <input type="number" min="1" placeholder="Cant." required value={nuevaOrden.cantidad_unidades} onChange={e => setNuevaOrden({...nuevaOrden, cantidad_unidades: parseInt(e.target.value) || 1})} style={{ flex: 1 }} />
+                      </div>
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        {ordenEditandoId && (
+                          <button className="btn sec sm" type="button" onClick={cancelarEdicionOrden} style={{ flex: 1 }}>Cancelar</button>
+                        )}
+                        <button className="btn sm" type="submit" style={{ flex: 2 }}>
+                          {ordenEditandoId ? 'Guardar Cambios en Orden' : 'Programar Ruta'}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
                 </div>
-              </div>
+              )}
 
               {/* TABLA PENDIENTES */}
               <div className="card">
                 <div className="row">
                   <div className="lbl">Rutas Pendientes por Ejecutar</div>
-                  <span className="chip info">{ordenesPendientes.length} Programadas</span>
+                  <span className="chip">{ordenesPendientes.length} En Tablero</span>
                 </div>
                 {cargandoOrdenes ? <div className="muted small">Cargando...</div> : (
                   <div style={{ overflowX: 'auto' }}>
                     <table>
-                      <thead><tr><th>N° RM / Pedido</th><th>Fecha</th><th>Cliente</th><th>Vehículo / Unidades</th><th>Acción</th></tr></thead>
+                      <thead><tr><th>N° RM / Pedido</th><th>Fecha</th><th>Cliente / Detalle</th><th>Vehículo / Servicio</th><th>Acciones</th></tr></thead>
                       <tbody>
                         {ordenesPendientes.length === 0 ? <tr><td colSpan="5" className="muted small" style={{textAlign:'center'}}>No hay resultados.</td></tr> : (
                           ordenesPendientes.map(ord => (
                             <tr key={ord.id}>
-                              <td style={{fontWeight: '500'}} className="mono">{ord.numero_rm} <br/><span className="muted small">{ord.pedido_documento || 'Sin pedido'}</span></td>
+                              <td style={{fontWeight: '600'}} className="mono">{ord.numero_rm}<br/><span className="muted small">{ord.pedido_documento || 'Manual'}</span></td>
                               <td>{ord.fecha}</td>
-                              <td>{ord.cliente_nombre}</td>
-                              <td className="mono">{ord.vehiculo_placa}<br/><span className="muted small">{ord.cantidad_unidades} Baño(s)</span></td>
+                              <td>
+                                <b>{ord.cliente_nombre}</b>
+                                {ord.direccion && <div className="muted small">📍 {ord.direccion}</div>}
+                                {ord.sitio && <div className="muted small">{ord.sitio}</div>}
+                              </td>
+                              <td className="mono">
+                                {ord.vehiculo_placa}<br/>
+                                <span className="muted small">
+                                  {ord.linea_servicio === 'Aseo Industrial' ? '🏭 Aseo Industrial' : `🚽 ${ord.cantidad_unidades} Baño(s)`}
+                                </span>
+                              </td>
                               <td>
                                 {ord.estado === 'Anulada' ? (
-                                  <span className="chip warn">Anulada</span>
+                                  <span className="chip warn">Anulada (RM Quemado)</span>
+                                ) : puedeEditarOperacion ? (
+                                  <div style={{ display: 'flex', gap: '6px' }}>
+                                    <button onClick={() => iniciarEdicionOrden(ord)} className="btn sec sm" style={{ padding: '0 10px', minHeight: '32px' }}>✏️ Editar</button>
+                                    <button onClick={() => anularOrden(ord.id, ord.numero_rm)} className="btn sm" style={{ background: '#C2410C', padding: '0 10px', minHeight: '32px' }}>Anular</button>
+                                  </div>
                                 ) : (
-                                  <button onClick={() => anularOrden(ord.id)} className="btn sm" style={{ backgroundColor: '#C2410C', padding: '0 8px', minHeight: '30px' }}>Anular</button>
+                                  <span className="chip">Programada</span>
                                 )}
                               </td>
                             </tr>
@@ -251,25 +783,52 @@ function App() {
                 )}
               </div>
 
-              {/* TABLA EJECUTADAS (HISTORIAL) */}
+              {/* TABLA EJECUTADAS (HISTORIAL + BACKUP PDF + REENVIAR CORREO) */}
               <div className="card">
                 <div className="row">
-                  <div className="lbl">Historial de Remisiones Ejecutadas</div>
-                  <span className="chip good">{historialRemisiones.length} Registros</span>
+                  <div className="lbl">Historial de Remisiones Ejecutadas (Backup PDFs y Conciliación)</div>
+                  <span className="chip good">{historialRemisiones.length} Cerradas</span>
                 </div>
                 {cargandoOrdenes ? <div className="muted small">Cargando...</div> : (
                   <div style={{ overflowX: 'auto' }}>
                     <table>
-                      <thead><tr><th>N° RM</th><th>Cliente</th><th>Vehículo</th><th>Fecha Cierre</th><th>Estado</th></tr></thead>
+                      <thead><tr><th>N° RM</th><th>Cliente / Detalle Ejecutado</th><th>Vehículo</th><th>Fecha Cierre</th><th>Soporte y Envío</th></tr></thead>
                       <tbody>
-                        {historialRemisiones.length === 0 ? <tr><td colSpan="5" className="muted small" style={{textAlign:'center'}}>No hay remisiones en el historial.</td></tr> : (
+                        {historialRemisiones.length === 0 ? <tr><td colSpan="5" className="muted small" style={{textAlign:'center'}}>No hay remisiones cerradas en este filtro.</td></tr> : (
                           historialRemisiones.map(rem => (
                             <tr key={rem.id}>
                               <td className="mono" style={{fontWeight: '600'}}>{rem.numero_rm}</td>
-                              <td>{rem.cliente}</td>
+                              <td>
+                                <b>{rem.cliente}</b>
+                                {rem.observaciones && <div className="muted small">{rem.observaciones}</div>}
+                                {rem.alertas && <div className="small" style={{ color: '#D97706', fontWeight: '600' }}>⚠️ {rem.alertas}</div>}
+                              </td>
                               <td className="mono">{rem.vehiculo_placa}</td>
                               <td>{rem.hora_final ? new Date(rem.hora_final).toLocaleString() : 'N/A'}</td>
-                              <td><span className={`chip ${rem.estado === 'Cerrada' ? 'good' : 'warn'}`}>{rem.estado}</span></td>
+                              <td>
+                                {rem.pdf_url ? (
+                                  <div style={{ display: 'flex', gap: '6px' }}>
+                                    <a 
+                                      href={`${API_BASE}/${rem.pdf_url}`} 
+                                      target="_blank" 
+                                      rel="noopener noreferrer" 
+                                      className="btn sm" 
+                                      style={{ minHeight: '32px', padding: '0 10px', textDecoration: 'none', fontSize: '13px' }}
+                                    >
+                                      📄 Ver PDF
+                                    </a>
+                                    <button
+                                      onClick={() => reenviarCorreo(rem.numero_rm)}
+                                      className="btn sec sm"
+                                      style={{ minHeight: '32px', padding: '0 10px', fontSize: '13px' }}
+                                    >
+                                      📧 Reenviar
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <span className="chip good">{rem.estado}</span>
+                                )}
+                              </td>
                             </tr>
                           ))
                         )}
@@ -285,45 +844,73 @@ function App() {
           {/* ================= MÓDULO DE CLIENTES ================= */}
           {vistaActual === 'clientes' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-              <div className="card">
-                <div className="lbl">Registrar Nuevo Cliente</div>
-                <form onSubmit={manejarEnvioCliente} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-                  <div className="grid2">
-                    <label className="field">Razón Social <input required value={nuevoCliente.nombre} onChange={e => setNuevoCliente({...nuevoCliente, nombre: e.target.value})} placeholder="Ej. Constructora Alfa S.A.S" /></label>
-                    <label className="field">NIT <input required value={nuevoCliente.nit} onChange={e => setNuevoCliente({...nuevoCliente, nit: e.target.value})} placeholder="Ej. 900.123.456-7" /></label>
+              {puedeEditarOperacion && (
+                <div className="card">
+                  <div className="lbl">
+                    {clienteEditandoId ? '✏️ Editando Cliente (Cruce exacto con Siesa)' : 'Registrar Nuevo Cliente'}
                   </div>
-                  <div className="grid2">
-                    <label className="field">Correo de Facturación <input required type="email" value={nuevoCliente.correo} onChange={e => setNuevoCliente({...nuevoCliente, correo: e.target.value})} placeholder="facturacion@alfa.com" /></label>
-                    <label className="field">Teléfono del Cliente <input value={nuevoCliente.telefono} onChange={e => setNuevoCliente({...nuevoCliente, telefono: e.target.value})} placeholder="Opcional" /></label>
-                  </div>
-                  <label className="field">Dirección <input value={nuevoCliente.direccion} onChange={e => setNuevoCliente({...nuevoCliente, direccion: e.target.value})} placeholder="Dirección principal de facturación" /></label>
-                  
-                  <div className="banner info" style={{ padding: '8px 12px', marginTop: '8px' }}><b>Asignación Comercial</b></div>
-                  <div className="grid2">
-                    <label className="field">Nombre Asesor <input value={nuevoCliente.nombre_comercial} onChange={e => setNuevoCliente({...nuevoCliente, nombre_comercial: e.target.value})} placeholder="Ej. Karol" /></label>
-                    <label className="field">Correo Asesor <input type="email" value={nuevoCliente.correo_comercial} onChange={e => setNuevoCliente({...nuevoCliente, correo_comercial: e.target.value})} placeholder="comercial@bamocol.com" /></label>
-                  </div>
+                  <form onSubmit={manejarEnvioCliente} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                    <div className="grid2">
+                      <label className="field">Razón Social (Igual a Siesa) <input required value={nuevoCliente.nombre} onChange={e => setNuevoCliente({...nuevoCliente, nombre: e.target.value})} placeholder="Ej. CLARIOS ANDINA S.A.S" /></label>
+                      <label className="field">NIT <input required value={nuevoCliente.nit} onChange={e => setNuevoCliente({...nuevoCliente, nit: e.target.value})} placeholder="Ej. 900.123.456-7" /></label>
+                    </div>
+                    <div className="grid2">
+                      <label className="field">Correo del Cliente (Envío de PDF) <input required type="email" value={nuevoCliente.correo} onChange={e => setNuevoCliente({...nuevoCliente, correo: e.target.value})} placeholder="recepcion@cliente.com" /></label>
+                      <label className="field">Teléfono Contacto (Visible en App) <input value={nuevoCliente.telefono} onChange={e => setNuevoCliente({...nuevoCliente, telefono: e.target.value})} placeholder="Ej. 315 000 0000" /></label>
+                    </div>
+                    <label className="field">Dirección / Ubicación <input value={nuevoCliente.direccion} onChange={e => setNuevoCliente({...nuevoCliente, direccion: e.target.value})} placeholder="Dirección de despacho" /></label>
+                    
+                    <div className="banner info"><b>Asignación Comercial (Segundo destinatario del PDF)</b></div>
+                    <div className="grid2">
+                      <label className="field">Nombre Comercial <input value={nuevoCliente.nombre_comercial} onChange={e => setNuevoCliente({...nuevoCliente, nombre_comercial: e.target.value})} placeholder="Ej. Karol" /></label>
+                      <label className="field">Correo Comercial <input type="email" value={nuevoCliente.correo_comercial} onChange={e => setNuevoCliente({...nuevoCliente, correo_comercial: e.target.value})} placeholder="comercial@bamocol.com" /></label>
+                    </div>
 
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '8px' }}>
-                    <button className="btn sm" type="submit">Guardar Cliente</button>
-                  </div>
-                </form>
-              </div>
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                      {clienteEditandoId && (
+                        <button className="btn sec sm" type="button" onClick={cancelarEdicionCliente}>Cancelar Edición</button>
+                      )}
+                      <button className="btn sm" type="submit">
+                        {clienteEditandoId ? 'Actualizar Datos del Cliente' : 'Guardar Cliente'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              )}
 
-              <div className="card" style={{ flex: 1, overflowY: 'auto' }}>
+              <div className="card" style={{ flex: 1 }}>
                 <div className="row">
-                  <div className="lbl">Directorio Activo</div>
-                  <span className="chip">{Array.isArray(clientes) ? clientes.length : 0} Clientes</span>
+                  <div className="lbl">Directorio Activo ({clientesFiltrados.length})</div>
+                  <input 
+                    type="text" 
+                    placeholder="🔍 Buscar cliente..." 
+                    value={busquedaCliente} 
+                    onChange={e => setBusquedaCliente(e.target.value)} 
+                    style={{ width: '260px' }}
+                  />
                 </div>
                 {cargandoClientes ? <div className="muted small">Cargando...</div> : (
                   <div style={{ overflowX: 'auto' }}>
                     <table>
-                      <thead><tr><th>Razón Social</th><th>NIT</th><th>Correo Cliente</th><th>Asesor Asignado</th></tr></thead>
+                      <thead><tr><th>Razón Social</th><th>Teléfono / Dirección</th><th>Correo Cliente</th><th>Comercial Asignado</th><th>Acción</th></tr></thead>
                       <tbody>
-                        {(!Array.isArray(clientes) || clientes.length === 0) ? <tr><td colSpan="4" className="muted small" style={{textAlign:'center'}}>No hay clientes registrados.</td></tr> : (
-                          clientes.map(cli => (
+                        {clientesFiltrados.length === 0 ? <tr><td colSpan="5" className="muted small" style={{textAlign:'center'}}>No hay clientes registrados.</td></tr> : (
+                          clientesFiltrados.map(cli => (
                             <tr key={cli.id}>
-                              <td style={{fontWeight: '500'}}>{cli.nombre}</td><td className="mono muted">{cli.nit}</td><td>{cli.correo}</td><td><span className="chip info">{cli.nombre_comercial || 'Sin asignar'}</span></td>
+                              <td style={{fontWeight: '500'}}>{cli.nombre}<br/><span className="mono muted small">{cli.nit}</span></td>
+                              <td>{cli.telefono || 'No registrado'}<br/><span className="muted small">{cli.direccion || 'Sin dirección'}</span></td>
+                              <td>{cli.correo}</td>
+                              <td>
+                                <span className="chip">{cli.nombre_comercial || 'Sin asignar'}</span>
+                                {cli.correo_comercial && <div className="muted small">{cli.correo_comercial}</div>}
+                              </td>
+                              <td>
+                                {puedeEditarOperacion && (
+                                  <button className="btn sec sm" style={{ minHeight: '32px', padding: '0 10px' }} onClick={() => iniciarEdicionCliente(cli)}>
+                                    ✏️ Editar
+                                  </button>
+                                )}
+                              </td>
                             </tr>
                           ))
                         )}
@@ -336,13 +923,13 @@ function App() {
           )}
 
           {/* ================= MÓDULO DE VEHÍCULOS ================= */}
-          {vistaActual === 'vehiculos' && (
+          {vistaActual === 'vehiculos' && puedeEditarOperacion && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div className="card">
                 <div className="lbl">Registrar Vehículo a la Flota</div>
                 <form onSubmit={manejarEnvioVehiculo} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                   <div className="grid2">
-                    <label className="field">Placa <input required className="mono" value={nuevoVehiculo.placa} onChange={e => setNuevoVehiculo({...nuevoVehiculo, placa: e.target.value.toUpperCase()})} placeholder="AAA123" /></label>
+                    <label className="field">Placa <input required className="mono" value={nuevoVehiculo.placa} onChange={e => setNuevoVehiculo({...nuevoVehiculo, placa: e.target.value.toUpperCase()})} placeholder="VKK768" /></label>
                     <label className="field">Sucursal <select value={nuevoVehiculo.sucursal} onChange={e => setNuevoVehiculo({...nuevoVehiculo, sucursal: e.target.value})}><option value="CALI">Cali</option><option value="BOGOTA">Bogotá</option></select></label>
                   </div>
                   <div className="grid2">
@@ -368,31 +955,92 @@ function App() {
                 </form>
               </div>
 
-              <div className="card" style={{ flex: 1, overflowY: 'auto' }}>
+              <div className="card">
                 <div className="row">
                   <div className="lbl">Flota Registrada</div>
-                  <span className="chip">{Array.isArray(vehiculos) ? vehiculos.length : 0} Vehículos</span>
+                  <span className="chip">{vehiculos.length} Vehículos</span>
                 </div>
-                {cargandoVehiculos ? <div className="muted small">Cargando...</div> : (
-                  <div style={{ overflowX: 'auto' }}>
-                    <table>
-                      <thead><tr><th>Placa</th><th>Detalles</th><th>Capacidad</th><th>Estado</th></tr></thead>
-                      <tbody>
-                        {(!Array.isArray(vehiculos) || vehiculos.length === 0) ? <tr><td colSpan="4" className="muted small" style={{textAlign:'center'}}>No hay vehículos.</td></tr> : (
-                          vehiculos.map(v => (
-                            <tr key={v.placa}>
-                              <td className="mono" style={{fontWeight: '600'}}>{v.placa}</td>
-                              <td><span className="muted small">{v.tipo} · {v.marca} {v.linea_vehiculo}</span></td>
-                              <td className="mono small">{v.capacidad_desechos_m3} / {v.capacidad_agua_m3}</td>
-                              <td><span className="chip good">{v.estado}</span></td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+                <table>
+                  <thead><tr><th>Placa</th><th>Detalles</th><th>Capacidad</th><th>Estado</th></tr></thead>
+                  <tbody>
+                    {vehiculos.map(v => (
+                      <tr key={v.placa}>
+                        <td className="mono" style={{fontWeight: '600'}}>{v.placa}</td>
+                        <td><span className="muted small">{v.tipo} · {v.marca} {v.linea_vehiculo}</span></td>
+                        <td className="mono small">{v.capacidad_desechos_m3} / {v.capacidad_agua_m3}</td>
+                        <td><span className="chip good">{v.estado}</span></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
+            </div>
+          )}
+
+          {/* ================= MÓDULO DE USUARIOS Y ROLES (SOLO ADMIN) ================= */}
+          {vistaActual === 'usuarios' && usuarioActivo.rol === 'ADMIN' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+              <div className="card">
+                <div className="lbl">Crear Nuevo Usuario del Sistema</div>
+                <form onSubmit={manejarCrearUsuario} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <div className="grid2">
+                    <label className="field">Nombre de Usuario (Login) <input required value={nuevoUsuario.username} onChange={e => setNuevoUsuario({...nuevoUsuario, username: e.target.value.toLowerCase()})} placeholder="Ej: karol.comercial" /></label>
+                    <label className="field">Nombre Completo <input required value={nuevoUsuario.nombre_completo} onChange={e => setNuevoUsuario({...nuevoUsuario, nombre_completo: e.target.value})} placeholder="Ej: Karol Pérez" /></label>
+                  </div>
+                  <div className="grid2">
+                    <label className="field">Correo Electrónico (Para recuperar clave) <input required type="email" value={nuevoUsuario.correo} onChange={e => setNuevoUsuario({...nuevoUsuario, correo: e.target.value})} placeholder="usuario@bamocol.com" /></label>
+                    <label className="field">Contraseña Inicial <input required type="password" value={nuevoUsuario.password} onChange={e => setNuevoUsuario({...nuevoUsuario, password: e.target.value})} placeholder="Mínimo 6 caracteres" /></label>
+                  </div>
+                  <label className="field">Rol de Acceso en BAMOCOL
+                    <select value={nuevoUsuario.rol} onChange={e => setNuevoUsuario({...nuevoUsuario, rol: e.target.value})}>
+                      <option value="OPERACIONES">OPERACIONES (Programar rutas, subir Excel, editar clientes)</option>
+                      <option value="CONSULTA">CONSULTA - Cartera / Comercial (Ver PDFs, exportar Excel, reenviar correos)</option>
+                      <option value="ADMIN">ADMIN (Control total y gestión de usuarios)</option>
+                    </select>
+                  </label>
+                  <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <button className="btn sm" type="submit">Crear Usuario</button>
+                  </div>
+                </form>
+              </div>
+
+              <div className="card">
+                <div className="lbl">Usuarios Registrados ({usuarios.length})</div>
+                <table>
+                  <thead><tr><th>Usuario</th><th>Nombre Completo</th><th>Correo</th><th>Rol</th><th>Acción</th></tr></thead>
+                  <tbody>
+                    {usuarios.map(u => (
+                      <tr key={u.id}>
+                        <td className="mono" style={{fontWeight: '600'}}>@{u.username}</td>
+                        <td>{u.nombre_completo}</td>
+                        <td>{u.correo}</td>
+                        <td><span className="chip good">{u.rol}</span></td>
+                        <td>
+                          {u.username !== 'admin' && (
+                            <button className="btn sec sm" onClick={() => eliminarUsuario(u.id, u.username)} style={{ minHeight: '30px', padding: '0 10px', color: '#FB923C' }}>Eliminar</button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* ================= MÓDULO MI CUENTA / CAMBIAR CONTRASEÑA ================= */}
+          {vistaActual === 'cuenta' && (
+            <div className="card" style={{ maxWidth: '520px' }}>
+              <div className="lbl">Actualizar Mi Contraseña</div>
+              <form onSubmit={manejarCambioClave} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <label className="field">Contraseña Actual
+                  <input required type="password" value={cambioClave.password_actual} onChange={e => setCambioClave({...cambioClave, password_actual: e.target.value})} />
+                </label>
+                <label className="field">Nueva Contraseña
+                  <input required type="password" value={cambioClave.password_nueva} onChange={e => setCambioClave({...cambioClave, password_nueva: e.target.value})} />
+                </label>
+                <button className="btn sm" type="submit">Guardar Nueva Contraseña</button>
+              </form>
             </div>
           )}
 

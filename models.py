@@ -132,3 +132,15 @@ class Orden(Base):
     vehiculo_placa = Column(String, nullable=True)
     cantidad_unidades = Column(Integer, default=1) # Cantidad de baños
     estado = Column(String, default="Programada") # "Programada", "Cerrada", "Anulada"
+
+
+class Usuario(Base):
+    __tablename__ = "usuarios"
+
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String, unique=True, index=True)
+    nombre_completo = Column(String)
+    correo = Column(String, unique=True, index=True)
+    password_hash = Column(String)
+    rol = Column(String, default="OPERACIONES") # "ADMIN", "OPERACIONES", "CONSULTA"
+    activo = Column(Boolean, default=True)

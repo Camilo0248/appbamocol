@@ -1,92 +1,131 @@
-from fastapi import FastAPI, Depends, BackgroundTasks # <- AÑADIMOS BackgroundTasks
+from fastapi import FastAPI, Depends, BackgroundTasks, File, UploadFile, Form, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi import FastAPI, Depends, HTTPException, Body
-from pydantic import BaseModel
-from typing import List, Dict, Any
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import Response, StreamingResponse
+from typing import List
 from sqlalchemy.orm import Session
+from sqlalchemy import or_
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Depends, BackgroundTasks, File, UploadFile, Form, HTTPException
+from datetime import datetime
 import os
 import base64
 import uuid
-from fastapi import File, UploadFile, Form
-import shutil
+import hashlib
+import secrets
 import pandas as pd
 import io
-import models
-import schemas
-from typing import Dict, Any
-from database import engine, get_db, SessionLocal
-import pdf_generator # <- Importamos tu nuevo generador de PDF
 import smtplib
-from fastapi import Request
 from email.message import EmailMessage
 
-# Crear carpetas para las fotos y PDFs de BAMOCOL
+import models
+import schemas
+from database import engine, get_db, SessionLocal
+import pdf_generator
+
+# Crear carpetas necesarias
 os.makedirs("uploads/fotos", exist_ok=True)
 os.makedirs("uploads/firmas", exist_ok=True)
-os.makedirs("uploads/pdfs", exist_ok=True) # <- Carpeta para los PDFs
+os.makedirs("uploads/pdfs", exist_ok=True)
 
-# --- Configuración de Correo BAMOCOL ---
+# --- Configuración de Correo BAMOCOL (cPanel) ---
 SMTP_SERVER = "blanco.dongee.com"
 SMTP_PORT = 465
-EMAIL_SENDER = "Notificaciones@bamocol.com" # -> ¡PON TU CORREO AQUÍ!
-EMAIL_PASSWORD = "Bamocolnotificaciones" # -> ¡PON TU CONTRASEÑA DE APLICACIÓN AQUÍ!
+EMAIL_SENDER = "Notificaciones@bamocol.com"
+EMAIL_PASSWORD = "Bamocolnotificaciones"
 
-def generar_y_enviar_correo(remision_db, destinatarios: list):
-    """Tarea en segundo plano: Genera el PDF y lo envía por correo electrónico."""
-    if not destinatarios:
+# --- 2 CORREOS FIJOS DE LA EMPRESA ---
+CORREO_AUX_OPERATIVO = "operaciones@bamocol.com"
+CORREO_CARTERA = "cartera@bamocol.com"
+
+
+def cifrar_password(password: str) -> str:
+    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+
+
+def enviar_correo_generico(destinatarios: List[str], asunto: str, cuerpo: str, ruta_pdf: str = None):
+    destinatarios_limpios = list(set([
+        c.strip() for c in destinatarios
+        if c and "@" in c and "pendiente@" not in c.lower()
+    ]))
+    if not destinatarios_limpios:
         return
 
     try:
-        # 1. Llamar al generador para crear el archivo PDF
-        ruta_pdf = pdf_generator.crear_pdf_remision(remision_db)
-        
-        # 2. Armar el correo
         msg = EmailMessage()
-        msg["Subject"] = f"BAMOCOL - Soporte Remisión Digital {remision_db.numero_rm}"
+        msg["Subject"] = asunto
         msg["From"] = EMAIL_SENDER
-        msg["To"] = ", ".join(destinatarios)
-        
-        cuerpo = f"""Cordial saludo,
-
-Adjuntamos el soporte digital en formato PDF para la remisión {remision_db.numero_rm} del cliente {remision_db.cliente}, generada el {remision_db.hora_final.strftime('%Y-%m-%d %H:%M')}.
-
-Este documento incluye el registro de actividades, cantidades, firmas y evidencia fotográfica georreferenciada.
-
-Atentamente,
-Dirección de Operaciones BAMOCOL"""
+        msg["To"] = ", ".join(destinatarios_limpios)
         msg.set_content(cuerpo)
 
-        # 3. Adjuntar el archivo PDF
-        with open(ruta_pdf, 'rb') as f:
-            pdf_data = f.read()
-        msg.add_attachment(pdf_data, maintype='application', subtype='pdf', filename=f"Remision_{remision_db.numero_rm}.pdf")
+        if ruta_pdf and os.path.exists(ruta_pdf):
+            with open(ruta_pdf, 'rb') as f:
+                pdf_data = f.read()
+            msg.add_attachment(
+                pdf_data,
+                maintype='application',
+                subtype='pdf',
+                filename=os.path.basename(ruta_pdf)
+            )
 
-       # 4. Enviar a través de cPanel (Puerto 465 usa SMTP_SSL directo)
         with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT) as server:
             server.login(EMAIL_SENDER, EMAIL_PASSWORD)
             server.send_message(msg)
-        print(f"[OK] Correo con PDF enviado exitosamente a {destinatarios} desde cPanel")
+        print(f"[OK] Correo '{asunto}' enviado a: {destinatarios_limpios}")
     except Exception as e:
-        print(f"[ERROR] Tarea en segundo plano falló: {e}")
+        print(f"[ERROR] Falló envío de correo '{asunto}': {e}")
 
-def guardar_archivo_base64(datos_base64: str, carpeta: str) -> str:
-    if not datos_base64: return None
+
+def enviar_correo_pdf_background(ruta_pdf: str, numero_rm: str, cliente_nombre: str, fecha_str: str, destinatarios: List[str]):
+    asunto = f"BAMOCOL - Soporte Remisión Digital {numero_rm} - {cliente_nombre.upper()}"
+    cuerpo = f"""Cordial saludo,
+
+Adjuntamos el soporte digital en formato PDF para la remisión {numero_rm} del cliente {cliente_nombre}, cerrada el {fecha_str}.
+
+Este documento incluye el registro de actividades, cantidades ejecutadas, firma de conformidad y evidencia fotográfica georreferenciada.
+
+Atentamente,
+Dirección de Operaciones BAMOCOL S.A.
+www.bamocol.com"""
+    enviar_correo_generico(destinatarios, asunto, cuerpo, ruta_pdf)
+
+
+def guardar_archivo_base64(datos_base64: str, carpeta: str, extension: str = "jpg") -> str:
+    if not datos_base64:
+        return None
     if "," in datos_base64:
         datos_base64 = datos_base64.split(",")[1]
-    nombre_archivo = f"{uuid.uuid4().hex}.jpg"
-    ruta_relativa = os.path.join(carpeta, nombre_archivo)
+    nombre_archivo = f"{uuid.uuid4().hex}.{extension}"
+    ruta_relativa = os.path.join(carpeta, nombre_archivo).replace("\\", "/")
     with open(ruta_relativa, "wb") as fh:
         fh.write(base64.b64decode(datos_base64))
     return ruta_relativa
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     models.Base.metadata.create_all(bind=engine)
+    # Crear usuario ADMIN por defecto si la tabla de usuarios está vacía
+    db = SessionLocal()
+    try:
+        admin_existe = db.query(models.Usuario).first()
+        if not admin_existe:
+            admin_inicial = models.Usuario(
+                username="admin",
+                nombre_completo="Administrador General BAMOCOL",
+                correo="sistemas@bamocol.com",
+                password_hash=cifrar_password("bamocol2026"),
+                rol="ADMIN",
+                activo=True
+            )
+            db.add(admin_inicial)
+            db.commit()
+            print("[OK] Usuario maestro creado -> Usuario: admin | Clave: bamocol2026")
+    finally:
+        db.close()
     yield
 
-app = FastAPI(title="BAMOCOL - API Backend v1.0", lifespan=lifespan)
+
+app = FastAPI(title="BAMOCOL - API Backend v2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -95,341 +134,596 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ÚNICA RUTA DE SINCRONIZACIÓN BLINDADA (Reemplaza las duplicadas que tengas abajo)
+app.mount("/uploads", StaticFiles(directory="uploads"), name="uploads")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def ignorar_favicon():
+    return Response(status_code=204)
+
+
+# ==================== AUTENTICACIÓN, ROLES Y RECUPERACIÓN ====================
+
+@app.post("/api/auth/login", response_model=schemas.UsuarioResponse)
+def iniciar_sesion(credenciales: schemas.LoginRequest, db: Session = Depends(get_db)):
+    ident = credenciales.identificador.strip().lower()
+    hash_ingresado = cifrar_password(credenciales.password.strip())
+
+    usuario = db.query(models.Usuario).filter(
+        or_(
+            models.Usuario.username.ilike(ident),
+            models.Usuario.correo.ilike(ident)
+        )
+    ).first()
+
+    if not usuario or usuario.password_hash != hash_ingresado:
+        raise HTTPException(status_code=401, detail="Usuario o contraseña incorrectos.")
+
+    if not usuario.activo:
+        raise HTTPException(status_code=403, detail="Este usuario se encuentra desactivado.")
+
+    return usuario
+
+
+@app.post("/api/auth/recuperar")
+def recuperar_usuario_y_clave(req: schemas.RecuperarRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    """Envía al correo registrado el recordatorio del nombre de usuario y una contraseña temporal."""
+    correo_limpio = req.correo.strip().lower()
+    usuario = db.query(models.Usuario).filter(models.Usuario.correo.ilike(correo_limpio)).first()
+
+    if not usuario:
+        raise HTTPException(status_code=404, detail="No existe ningún usuario registrado con ese correo electrónico.")
+
+    clave_temporal = f"Bamocol{secrets.randbelow(9000) + 1000}*"
+    usuario.password_hash = cifrar_password(clave_temporal)
+    db.commit()
+
+    asunto = "BAMOCOL - Recuperación de Usuario y Contraseña"
+    cuerpo = f"""Hola {usuario.nombre_completo},
+
+Has solicitado recordar tu usuario y restablecer tu contraseña para el Panel Administrativo de Remisión Digital BAMOCOL.
+
+Tus datos de acceso son:
+- Nombre de Usuario: {usuario.username}
+- Rol Asignado: {usuario.rol}
+- Nueva Contraseña Temporal: {clave_temporal}
+
+Te recomendamos cambiar esta contraseña desde la pestaña 'Mi Cuenta' una vez ingreses al sistema.
+
+Atentamente,
+Área de Sistemas - BAMOCOL S.A."""
+
+    background_tasks.add_task(enviar_correo_generico, [usuario.correo], asunto, cuerpo, None)
+    return {"mensaje": f"Se enviaron tu usuario ({usuario.username}) y una clave temporal al correo {usuario.correo}."}
+
+
+@app.put("/api/usuarios/{usuario_id}/cambiar_password")
+def cambiar_mi_password(usuario_id: int, req: schemas.CambiarPasswordRequest, db: Session = Depends(get_db)):
+    u = db.query(models.Usuario).filter(models.Usuario.id == usuario_id).first()
+    if not u:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+
+    if u.password_hash != cifrar_password(req.password_actual.strip()):
+        raise HTTPException(status_code=400, detail="La contraseña actual no es correcta.")
+
+    u.password_hash = cifrar_password(req.password_nueva.strip())
+    db.commit()
+    return {"mensaje": "Contraseña actualizada exitosamente."}
+
+
+@app.get("/api/usuarios", response_model=List[schemas.UsuarioResponse])
+def listar_usuarios(db: Session = Depends(get_db)):
+    return db.query(models.Usuario).order_by(models.Usuario.id.asc()).all()
+
+
+@app.post("/api/usuarios", response_model=schemas.UsuarioResponse)
+def crear_usuario(nuevo: schemas.UsuarioCreate, db: Session = Depends(get_db)):
+    existe = db.query(models.Usuario).filter(
+        or_(
+            models.Usuario.username.ilike(nuevo.username.strip()),
+            models.Usuario.correo.ilike(nuevo.correo.strip())
+        )
+    ).first()
+    if existe:
+        raise HTTPException(status_code=400, detail="El nombre de usuario o el correo ya están registrados.")
+
+    u = models.Usuario(
+        username=nuevo.username.strip().lower(),
+        nombre_completo=nuevo.nombre_completo.strip(),
+        correo=nuevo.correo.strip().lower(),
+        password_hash=cifrar_password(nuevo.password.strip()),
+        rol=nuevo.rol,
+        activo=True
+    )
+    db.add(u)
+    db.commit()
+    db.refresh(u)
+    return u
+
+
+@app.delete("/api/usuarios/{usuario_id}")
+def eliminar_usuario(usuario_id: int, db: Session = Depends(get_db)):
+    u = db.query(models.Usuario).filter(models.Usuario.id == usuario_id).first()
+    if not u:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    if u.username == "admin":
+        raise HTTPException(status_code=400, detail="No se puede eliminar la cuenta principal admin.")
+    db.delete(u)
+    db.commit()
+    return {"mensaje": "Usuario eliminado correctamente."}
+
+
+# ==================== SINCRONIZACIÓN DE REMISIONES Y EXPORTACIÓN EXCEL ====================
+
 @app.post("/api/sync/remision_completa")
 async def recibir_remision_completa(request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    """Recibe el JSON dinámico de Android, guarda las fotos y firmas en disco, y cierra la remisión."""
+    archivos_temporales = []
     try:
         datos = await request.json()
         numero_rm = datos.get("numero_rm")
         cliente = datos.get("cliente", "Sin Cliente")
         vehiculo_placa = datos.get("vehiculo_placa", "LFL553")
+        linea_servicio = datos.get("linea_servicio", "Aseo Sanitario")
         hora_final_str = datos.get("hora_final", "")
 
         if not numero_rm:
             raise HTTPException(status_code=400, detail="Falta el número de RM")
 
-        # 1. Buscar la orden programada y cerrarla
         orden = db.query(models.Orden).filter(models.Orden.numero_rm == numero_rm).first()
         if orden:
             orden.estado = "Cerrada"
-            
-        # 2. Registrarla en el Historial de Remisiones
+            if orden.linea_servicio:
+                linea_servicio = orden.linea_servicio
+
         existe = db.query(models.Remision).filter(models.Remision.numero_rm == numero_rm).first()
-        if not existe:
-            from datetime import datetime
-            h_final = datetime.now()
-            try:
-                if hora_final_str:
-                    h_final = datetime.fromisoformat(hora_final_str)
-            except:
-                pass
-
-            remision_id = datos.get("id", f"{numero_rm}-{uuid.uuid4().hex[:6]}")
-            nueva_remision = models.Remision(
-                id=remision_id,
-                numero_rm=numero_rm,
-                sucursal=datos.get("sucursal", "CALI"),
-                cliente=cliente,
-                sitio=datos.get("sitio", ""),
-                vehiculo_placa=vehiculo_placa,
-                hora_final=h_final,
-                estado="Cerrada"
-            )
-            db.add(nueva_remision)
-            
-            # 3. Guardar las fotos enviadas por Android en "uploads/fotos"
-            fotos = datos.get("fotos", [])
-            for f in fotos:
-                base64_data = f.get("base64_data")
-                if base64_data:
-                    ruta_foto = guardar_archivo_base64(base64_data, "uploads/fotos")
-                    foto_db = models.Foto(
-                        id=f.get("id", f"foto-{uuid.uuid4().hex[:6]}"),
-                        tipo=f.get("tipo", "antes"),
-                        fecha_hora=h_final,
-                        lat=f.get("lat", 0.0),
-                        lon=f.get("lon", 0.0),
-                        url=ruta_foto
-                    )
-                    nueva_remision.fotos.append(foto_db)
-
-            # 4. Guardar las firmas enviadas por Android en "uploads/firmas"
-            firmas = datos.get("firmas", [])
-            for firma in firmas:
-                base64_data = firma.get("base64_data")
-                if base64_data:
-                    ruta_firma = guardar_archivo_base64(base64_data, "uploads/firmas")
-                    firma_db = models.Firma(
-                        rol=firma.get("rol", "cliente"),
-                        nombre=firma.get("nombre", "Cliente App"),
-                        cargo=firma.get("cargo", "Recibe"),
-                        fecha_hora=h_final,
-                        imagen_url=ruta_firma
-                    )
-                    nueva_remision.firmas.append(firma_db)
-
+        if existe:
             db.commit()
-            print(f"[OK] Remisión {numero_rm} procesada: fotos y firmas guardadas en disco.")
-        
-        return {"mensaje": "Remisión sincronizada y archivos guardados con éxito"}
-        
+            return {"mensaje": "La remisión ya había sido sincronizada previamente."}
+
+        h_final = datetime.now()
+        try:
+            if hora_final_str:
+                h_final = datetime.fromisoformat(hora_final_str)
+        except:
+            pass
+
+        nota_operario = datos.get("observaciones", "").strip()
+        if linea_servicio == "Aseo Industrial":
+            m3 = float(datos.get("m3_succionados", 0) or 0)
+            h_sondeo = float(datos.get("horas_sondeo", 0) or 0)
+            h_lavado = float(datos.get("horas_lavado", 0) or 0)
+            observaciones_txt = f"Aseo Industrial | Succión: {m3} m³ | Sondeo: {h_sondeo} h | Lavado: {h_lavado} h"
+            if nota_operario:
+                observaciones_txt = f"{observaciones_txt} | Obs: {nota_operario}"
+        else:
+            cant_prog = orden.cantidad_unidades if orden else 1
+            if nota_operario:
+                observaciones_txt = f"Aseo Sanitario | {nota_operario}"
+            else:
+                observaciones_txt = f"Aseo Sanitario | {cant_prog} Unidad(es) atendida(s)"
+
+        cliente_db = db.query(models.Cliente).filter(models.Cliente.nombre == cliente).first()
+        correo_cli = cliente_db.correo if cliente_db and cliente_db.correo else ""
+        correo_com = cliente_db.correo_comercial if cliente_db and cliente_db.correo_comercial else ""
+
+        remision_id = datos.get("id", f"{numero_rm}-{uuid.uuid4().hex[:6]}")
+        nueva_remision = models.Remision(
+            id=remision_id,
+            numero_rm=numero_rm,
+            sucursal=datos.get("sucursal", "CALI"),
+            cliente=cliente,
+            sitio=datos.get("sitio", ""),
+            contacto=datos.get("contacto", "Cliente en Campo"),
+            vehiculo_placa=vehiculo_placa,
+            hora_inicial=h_final,
+            hora_final=h_final,
+            observaciones=observaciones_txt,
+            estado="Cerrada",
+            correo_cliente=correo_cli,
+            correo_comercial=correo_com
+        )
+        db.add(nueva_remision)
+
+        if linea_servicio == "Aseo Industrial":
+            servicio_ind = models.RemisionServicio(
+                servicio_id="ASEO_INDUSTRIAL",
+                cantidad=float(datos.get("m3_succionados", 0) or 0),
+                horas=float(datos.get("horas_sondeo", 0) or 0) + float(datos.get("horas_lavado", 0) or 0)
+            )
+            nueva_remision.servicios.append(servicio_ind)
+
+        fotos = datos.get("fotos", [])
+        for f in fotos:
+            base64_data = f.get("base64_data")
+            if base64_data:
+                ruta_foto = guardar_archivo_base64(base64_data, "uploads/fotos", "jpg")
+                archivos_temporales.append(ruta_foto)
+                id_unico_foto = f"{numero_rm}-{f.get('id', 'foto')}-{uuid.uuid4().hex[:6]}"
+                foto_db = models.Foto(
+                    id=id_unico_foto,
+                    tipo=f.get("tipo", "antes"),
+                    fecha_hora=h_final,
+                    lat=float(f.get("lat", 0.0) or 0.0),
+                    lon=float(f.get("lon", 0.0) or 0.0),
+                    precision_m=10.0,
+                    hash_sha256="sha256-app",
+                    url=ruta_foto
+                )
+                nueva_remision.fotos.append(foto_db)
+
+        firmas = datos.get("firmas", [])
+        for firma in firmas:
+            base64_data = firma.get("base64_data")
+            motivo_sin_firma = firma.get("sin_firma_motivo", "").strip()
+            ruta_firma = None
+
+            if base64_data:
+                ruta_firma = guardar_archivo_base64(base64_data, "uploads/firmas", "png")
+                archivos_temporales.append(ruta_firma)
+
+            if motivo_sin_firma and not ruta_firma:
+                nueva_remision.alertas = f"Sin firma en sitio: {motivo_sin_firma}"
+
+            firma_db = models.Firma(
+                rol=firma.get("rol", "cliente"),
+                nombre=firma.get("nombre", "Cliente en Campo"),
+                cargo=firma.get("cargo", "Recibe"),
+                cedula=firma.get("cedula", "No registrada"),
+                fecha_hora=h_final,
+                imagen_url=ruta_firma,
+                sin_firma_motivo=motivo_sin_firma if motivo_sin_firma else None
+            )
+            nueva_remision.firmas.append(firma_db)
+
+        ruta_pdf_generado = pdf_generator.crear_pdf_remision(nueva_remision, linea_servicio)
+        nueva_remision.pdf_url = ruta_pdf_generado
+
+        for ruta_temp in archivos_temporales:
+            if ruta_temp and os.path.exists(ruta_temp):
+                try:
+                    os.remove(ruta_temp)
+                except Exception:
+                    pass
+
+        db.commit()
+
+        lista_4_correos = [
+            correo_cli,
+            correo_com,
+            CORREO_AUX_OPERATIVO,
+            CORREO_CARTERA
+        ]
+        background_tasks.add_task(
+            enviar_correo_pdf_background,
+            ruta_pdf_generado,
+            numero_rm,
+            cliente,
+            h_final.strftime('%Y-%m-%d %H:%M'),
+            lista_4_correos
+        )
+
+        return {"mensaje": "Remisión sincronizada y PDF generado", "pdf_url": ruta_pdf_generado}
+
     except Exception as e:
         db.rollback()
-        print(f"[ERROR] Falló al guardar archivos en servidor: {str(e)}")
         raise HTTPException(status_code=400, detail=str(e))
-@app.get("/api/asignaciones/{vehiculo_placa}")
-def obtener_ruta_movil(vehiculo_placa: str):
-    # Por ahora enviamos datos de prueba para verificar que Android y Python se comunican.
-    return {
-        "estado": "success",
-        "vehiculo": vehiculo_placa,
-        "total_asignaciones": 2,
-        "data": [
-            {
-                "id": "1",
-                "numero_rm": "RM-001",
-                "cliente": "Constructora Alfa",
-                "sitio": "Obra Centro",
-                "vehiculo_placa": vehiculo_placa,
-                "estado": "Pendiente"
-            },
-            {
-                "id": "2",
-                "numero_rm": "RM-002",
-                "cliente": "Ingenieros Beta",
-                "sitio": "Vía Principal",
-                "vehiculo_placa": vehiculo_placa,
-                "estado": "Pendiente"
-            }
-        ]
-    }
 
-@app.post("/api/remision/completar")
-async def completar_remision_con_archivos(
-    numero_rm: str = Form(...),
-    cliente: str = Form(...),
-    foto: UploadFile = File(...),
-    firma: UploadFile = File(...)
-):
-    """
-    Recibe los datos básicos de la remisión y guarda los archivos físicos 
-    enviados desde la aplicación móvil.
-    """
-    try:
-        # 1. Asegurar que las carpetas existen
-        os.makedirs("uploads/fotos", exist_ok=True)
-        os.makedirs("uploads/firmas", exist_ok=True)
-
-        # 2. Generar nombres únicos para los archivos
-        foto_filename = f"foto_{numero_rm}_{uuid.uuid4().hex}.jpg"
-        firma_filename = f"firma_{numero_rm}_{uuid.uuid4().hex}.png"
-        
-        ruta_foto = os.path.join("uploads/fotos", foto_filename)
-        ruta_firma = os.path.join("uploads/firmas", firma_filename)
-
-        # 3. Guardar la foto en el disco duro
-        with open(ruta_foto, "wb") as buffer:
-            shutil.copyfileobj(foto.file, buffer)
-            
-        # 4. Guardar la firma en el disco duro
-        with open(ruta_firma, "wb") as buffer:
-            shutil.copyfileobj(firma.file, buffer)
-
-        # En el futuro, aquí puedes agregar la lógica para vincular estas rutas 
-        # a tu base de datos PostgreSQL.
-
-        return {
-            "estado": "success",
-            "mensaje": f"Remisión {numero_rm} completada correctamente.",
-            "archivos": {
-                "foto": ruta_foto,
-                "firma": ruta_firma
-            }
-        }
-        
-    except Exception as e:
-        print(f"[ERROR] Falló la carga de archivos: {str(e)}")
-        return {"estado": "error", "mensaje": "Fallo al procesar los archivos en el servidor."} 
 
 @app.get("/api/remisiones")
 def listar_remisiones(db: Session = Depends(get_db)):
-    """Devuelve la lista de todas las remisiones guardadas en la base de datos."""
-    try:
-        # Traemos todas las remisiones ordenadas por la más reciente
-        remisiones = db.query(models.Remision).order_by(models.Remision.hora_final.desc()).all()
-        return remisiones
-    except Exception as e:
-        return {"estado": "error", "mensaje": str(e)}
+    return db.query(models.Remision).order_by(models.Remision.hora_final.desc()).all()
+
+
+@app.get("/api/remisiones/exportar_excel")
+def exportar_excel_conciliacion(fecha_desde: str = "", fecha_hasta: str = "", db: Session = Depends(get_db)):
+    """Exporta un archivo Excel (.xlsx) con el detalle ejecutado para conciliar y facturar en Siesa."""
+    remisiones = db.query(models.Remision).order_by(models.Remision.hora_final.desc()).all()
+    filas = []
+
+    for r in remisiones:
+        fecha_cierre_str = r.hora_final.strftime('%Y-%m-%d') if r.hora_final else ""
+        if fecha_desde and fecha_cierre_str < fecha_desde:
+            continue
+        if fecha_hasta and fecha_cierre_str > fecha_hasta:
+            continue
+
+        orden_orig = db.query(models.Orden).filter(models.Orden.numero_rm == r.numero_rm).first()
+        pedido_siesa = orden_orig.pedido_documento if orden_orig else ""
+        linea = orden_orig.linea_servicio if orden_orig else ("Aseo Industrial" if "Industrial" in (r.observaciones or "") else "Aseo Sanitario")
+        unidades_prog = orden_orig.cantidad_unidades if orden_orig else 1
+
+        filas.append({
+            "N° Remisión (RM)": r.numero_rm,
+            "Pedido Siesa": pedido_siesa,
+            "Fecha/Hora Cierre": r.hora_final.strftime('%Y-%m-%d %H:%M') if r.hora_final else "",
+            "Línea de Servicio": linea,
+            "Cliente": r.cliente,
+            "Placa Vehículo": r.vehiculo_placa,
+            "Cant. Programada Siesa": unidades_prog,
+            "Detalle Ejecutado / Novedades": r.observaciones or "",
+            "Recibido Por": r.contacto or "",
+            "Alerta / Sin Firma": r.alertas or "Con Firma en Sitio",
+            "Estado": r.estado,
+            "Archivo PDF Backup": r.pdf_url or ""
+        })
+
+    df_export = pd.DataFrame(filas)
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        df_export.to_excel(writer, index=False, sheet_name="Conciliacion_Siesa")
+    output.seek(0)
+
+    nombre_descarga = f"Conciliacion_BAMOCOL_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
+    headers = {"Content-Disposition": f'attachment; filename="{nombre_descarga}"'}
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers=headers
+    )
+
+
+@app.post("/api/remisiones/{numero_rm}/reenviar_correo")
+def reenviar_correo_remision(numero_rm: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
+    rem = db.query(models.Remision).filter(models.Remision.numero_rm == numero_rm).first()
+    if not rem or not rem.pdf_url or not os.path.exists(rem.pdf_url):
+        raise HTTPException(status_code=404, detail="No se encontró el archivo PDF en el servidor.")
+
+    cliente_db = db.query(models.Cliente).filter(models.Cliente.nombre == rem.cliente).first()
+    correo_cli = cliente_db.correo if cliente_db and cliente_db.correo else (rem.correo_cliente or "")
+    correo_com = cliente_db.correo_comercial if cliente_db and cliente_db.correo_comercial else (rem.correo_comercial or "")
+
+    rem.correo_cliente = correo_cli
+    rem.correo_comercial = correo_com
+    db.commit()
+
+    lista_4_correos = [correo_cli, correo_com, CORREO_AUX_OPERATIVO, CORREO_CARTERA]
+    fecha_str = rem.hora_final.strftime('%Y-%m-%d %H:%M') if rem.hora_final else datetime.now().strftime('%Y-%m-%d %H:%M')
+    background_tasks.add_task(enviar_correo_pdf_background, rem.pdf_url, rem.numero_rm, rem.cliente, fecha_str, lista_4_correos)
+
+    return {"mensaje": f"Reenviando soporte PDF de {numero_rm} a los 4 destinatarios."}
+
+
 @app.get("/api/clientes", response_model=list[schemas.ClienteResponse])
 def listar_clientes(db: Session = Depends(get_db)):
-    """Devuelve la lista de clientes."""
     return db.query(models.Cliente).order_by(models.Cliente.nombre.asc()).all()
+
 
 @app.post("/api/clientes", response_model=schemas.ClienteResponse)
 def crear_cliente(cliente: schemas.ClienteCreate, db: Session = Depends(get_db)):
-    """Guarda un cliente nuevo en la base de datos."""
     db_cliente = models.Cliente(**cliente.dict())
     try:
         db.add(db_cliente)
         db.commit()
         db.refresh(db_cliente)
         return db_cliente
-    except Exception as e:
+    except Exception:
         db.rollback()
-        # Si el NIT ya existe, lanzará un error que podemos manejar
-        raise HTTPException(status_code=400, detail="El cliente o NIT ya está registrado.") 
+        raise HTTPException(status_code=400, detail="El cliente o NIT ya está registrado.")
+
+
+@app.put("/api/clientes/{cliente_id}", response_model=schemas.ClienteResponse)
+def actualizar_cliente(cliente_id: int, datos: schemas.ClienteCreate, db: Session = Depends(get_db)):
+    cli = db.query(models.Cliente).filter(models.Cliente.id == cliente_id).first()
+    if not cli:
+        raise HTTPException(status_code=404, detail="Cliente no encontrado")
+
+    nombre_anterior = cli.nombre
+    cli.nombre = datos.nombre.strip()
+    cli.nit = datos.nit.strip()
+    cli.correo = datos.correo.strip()
+    cli.telefono = datos.telefono.strip() if datos.telefono else ""
+    cli.direccion = datos.direccion.strip() if datos.direccion else ""
+    cli.nombre_comercial = datos.nombre_comercial.strip() if datos.nombre_comercial else ""
+    cli.correo_comercial = datos.correo_comercial.strip() if datos.correo_comercial else ""
+
+    if nombre_anterior != cli.nombre:
+        ordenes_asociadas = db.query(models.Orden).filter(models.Orden.cliente_nombre == nombre_anterior).all()
+        for o in ordenes_asociadas:
+            o.cliente_nombre = cli.nombre
+
+    db.commit()
+    db.refresh(cli)
+    return cli
+
 
 @app.get("/api/vehiculos", response_model=list[schemas.VehiculoResponse])
 def listar_vehiculos(db: Session = Depends(get_db)):
-    """Devuelve la lista de vehículos."""
     return db.query(models.Vehiculo).order_by(models.Vehiculo.placa.asc()).all()
+
 
 @app.post("/api/vehiculos", response_model=schemas.VehiculoResponse)
 def crear_vehiculo(vehiculo: schemas.VehiculoCreate, db: Session = Depends(get_db)):
-    """Guarda un vehículo nuevo."""
     db_vehiculo = models.Vehiculo(**vehiculo.dict())
     try:
         db.add(db_vehiculo)
         db.commit()
         db.refresh(db_vehiculo)
         return db_vehiculo
-    except Exception as e:
+    except Exception:
         db.rollback()
         raise HTTPException(status_code=400, detail="La placa ya se encuentra registrada.")
 
+
 @app.get("/api/ordenes", response_model=list[schemas.OrdenResponse])
 def listar_ordenes(db: Session = Depends(get_db)):
-    """Devuelve las rutas programadas ordenadas por fecha."""
-    return db.query(models.Orden).order_by(models.Orden.fecha.desc()).all()
+    return db.query(models.Orden).order_by(models.Orden.id.desc()).all()
+
 
 @app.post("/api/ordenes", response_model=schemas.OrdenResponse)
 def crear_orden_manual(orden: schemas.OrdenCreate, db: Session = Depends(get_db)):
-    """Guarda una ruta manual. Si no trae RM, calcula el siguiente consecutivo de Siesa."""
-    if not orden.numero_rm:
-        # Busca la última remisión creada
+    if orden.numero_rm and orden.numero_rm.strip():
+        rm_limpio = orden.numero_rm.strip().upper()
+        if not rm_limpio.startswith("RM-"):
+            rm_limpio = f"RM-{rm_limpio}"
+        orden.numero_rm = rm_limpio
+
+        existe = db.query(models.Orden).filter(models.Orden.numero_rm == orden.numero_rm).first()
+        if existe:
+            raise HTTPException(status_code=400, detail=f"El {orden.numero_rm} ya existe (Estado: {existe.estado}) y no se puede reutilizar.")
+    else:
         last_rm = db.query(models.Orden).filter(models.Orden.numero_rm.like("RM-%")).order_by(models.Orden.numero_rm.desc()).first()
         if last_rm:
             try:
-                # Extrae el número (ej: de RM-00139574 saca 139574) y le suma 1
                 num = int(last_rm.numero_rm.split("-")[1])
                 orden.numero_rm = f"RM-{num + 1:08d}"
             except:
-                orden.numero_rm = "RM-00139574" # Número base de contingencia
+                orden.numero_rm = "RM-00139574"
         else:
             orden.numero_rm = "RM-00139574"
-            
-    db_orden = models.Orden(**orden.dict())
-    try:
-        db.add(db_orden)
-        db.commit()
-        db.refresh(db_orden)
-        return db_orden
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=400, detail="Error al guardar la orden manual.")
 
-@app.put("/api/ordenes/{orden_id}/anular")
-def anular_orden(orden_id: int, db: Session = Depends(get_db)):
-    """Anula una ruta. El RM se quema y no se vuelve a usar."""
+    db_orden = models.Orden(**orden.dict())
+    db.add(db_orden)
+    db.commit()
+    db.refresh(db_orden)
+    return db_orden
+
+
+@app.put("/api/ordenes/{orden_id}", response_model=schemas.OrdenResponse)
+def editar_orden_pendiente(orden_id: int, datos: schemas.OrdenCreate, db: Session = Depends(get_db)):
     orden = db.query(models.Orden).filter(models.Orden.id == orden_id).first()
     if not orden:
         raise HTTPException(status_code=404, detail="Orden no encontrada")
-    
+
+    orden.fecha = datos.fecha
+    orden.linea_servicio = datos.linea_servicio
+    orden.cliente_nombre = datos.cliente_nombre
+    orden.sitio = datos.sitio or ""
+    orden.direccion = datos.direccion or ""
+    orden.vehiculo_placa = (datos.vehiculo_placa or "").strip().upper()
+    orden.cantidad_unidades = datos.cantidad_unidades
+
+    db.commit()
+    db.refresh(orden)
+    return orden
+
+
+@app.put("/api/ordenes/{orden_id}/anular")
+def anular_orden(orden_id: int, db: Session = Depends(get_db)):
+    orden = db.query(models.Orden).filter(models.Orden.id == orden_id).first()
+    if not orden:
+        raise HTTPException(status_code=404, detail="Orden no encontrada")
+
     orden.estado = "Anulada"
     db.commit()
-    return {"mensaje": f"Remisión {orden.numero_rm} anulada exitosamente."}
+    return {"mensaje": f"Remisión {orden.numero_rm} anulada. El consecutivo quedó quemado permanentemente."}
+
 
 @app.post("/api/ordenes/importar")
 async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    """Lee el Excel de Siesa y crea todas las rutas en 1 segundo."""
     try:
         contents = await file.read()
         df = pd.read_excel(io.BytesIO(contents))
-        df = df.fillna("") # Limpiamos campos vacíos
-        
+
+        if "Nro documento" not in df.columns:
+            df = pd.read_excel(io.BytesIO(contents), header=1)
+
+        df.columns = [str(c).strip() for c in df.columns]
+        df = df.fillna("")
+
+        if "Nro documento" not in df.columns:
+            raise HTTPException(status_code=400, detail="El Excel no contiene la columna 'Nro documento' de Siesa.")
+
         ordenes_creadas = 0
-        
-        # Agrupamos por Nro de documento para no duplicar si hay varias filas del mismo servicio
+        clientes_nuevos = 0
+
         for rm, group in df.groupby("Nro documento"):
-            if not rm: continue
-            
-            # Verificamos si este RM ya se subió antes para no repetirlo
-            existe = db.query(models.Orden).filter(models.Orden.numero_rm == str(rm)).first()
-            if existe: continue
-            
+            rm_str = str(rm).strip()
+            if not rm_str or rm_str.lower() == "nan":
+                continue
+
+            existe = db.query(models.Orden).filter(models.Orden.numero_rm == rm_str).first()
+            if existe:
+                continue
+
             primera_fila = group.iloc[0]
-            fecha_limpia = str(primera_fila["Fecha"])[:10] # Formato YYYY-MM-DD
-            
-            # Tomamos la cantidad máxima de baños (ej: si son 2 USP ESTANDAR)
-            cantidad_banos = 1
+            fecha_limpia = str(primera_fila.get("Fecha", ""))[:10]
+            nombre_cliente = str(primera_fila.get("Razón social cliente despacho", "Sin Cliente")).strip()
+            placa = str(primera_fila.get("PLACA 1", "")).strip().upper()
+            pedido_doc = str(primera_fila.get("Pedido documento", "")).strip()
+
+            direccion_cliente = ""
+            if nombre_cliente:
+                cliente_db = db.query(models.Cliente).filter(models.Cliente.nombre == nombre_cliente).first()
+                if not cliente_db:
+                    nuevo_cli = models.Cliente(
+                        nombre=nombre_cliente,
+                        nit=f"PEND-{uuid.uuid4().hex[:6].upper()}",
+                        correo="pendiente@cliente.com",
+                        telefono="No registrado",
+                        direccion="",
+                        nombre_comercial="Sin asignar",
+                        correo_comercial=""
+                    )
+                    db.add(nuevo_cli)
+                    db.flush()
+                    clientes_nuevos += 1
+                else:
+                    direccion_cliente = cliente_db.direccion or ""
+
+            descripciones = " ".join(group["Desc. item"].astype(str)).upper()
+            es_industrial = "INDUSTRIAL" in descripciones or "U.M." in group.columns
+            linea_servicio = "Aseo Industrial" if es_industrial else "Aseo Sanitario"
+
+            sitio_resumen = ""
+            cantidad_unidades = 1
             try:
-                cantidad_banos = int(group["Cantidad"].max())
+                if es_industrial and "U.M." in group.columns:
+                    detalles_ind = []
+                    for _, fila in group.iterrows():
+                        um = str(fila.get("U.M.", "")).strip()
+                        cant = fila.get("Cantidad", 1)
+                        desc = str(fila.get("Desc. item", "")).strip()
+                        detalles_ind.append(f"{cant} {um} ({desc})")
+                    sitio_resumen = " | ".join(detalles_ind)
+                    cantidad_unidades = int(pd.to_numeric(group["Cantidad"], errors="coerce").fillna(1).sum())
+                else:
+                    cantidad_unidades = int(pd.to_numeric(group["Cantidad"], errors="coerce").fillna(1).max())
             except:
-                pass
-            
+                cantidad_unidades = 1
+
             nueva_orden = models.Orden(
-                numero_rm=str(rm),
-                pedido_documento=str(primera_fila.get("Pedido documento", "")),
+                numero_rm=rm_str,
+                pedido_documento=pedido_doc,
                 fecha=fecha_limpia,
-                linea_servicio="Aseo Sanitario",
-                cliente_nombre=str(primera_fila.get("Razón social cliente despacho", "")),
-                sitio="", # Siesa no lo especifica claro, se llena en campo
-                direccion="",
-                vehiculo_placa=str(primera_fila.get("PLACA 1", "")).strip(),
-                cantidad_unidades=cantidad_banos,
+                linea_servicio=linea_servicio,
+                cliente_nombre=nombre_cliente,
+                sitio=sitio_resumen,
+                direccion=direccion_cliente,
+                vehiculo_placa=placa,
+                cantidad_unidades=cantidad_unidades,
                 estado="Programada"
             )
             db.add(nueva_orden)
             ordenes_creadas += 1
-            
+
         db.commit()
-        return {"mensaje": f"Se importaron {ordenes_creadas} rutas exitosamente de Siesa."}
+        return {"mensaje": f"Se importaron {ordenes_creadas} rutas de Siesa ({clientes_nuevos} clientes nuevos auto-registrados)."}
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=f"Error leyendo el Excel: {str(e)}")
 
+
 @app.get("/api/rutas/{placa}")
 def descargar_ruta_conductor(placa: str, db: Session = Depends(get_db)):
-    """El celular llama aquí para descargar su ruta del día con teléfonos y cantidades."""
     rutas = db.query(models.Orden).filter(
-        models.Orden.vehiculo_placa == placa,
-        models.Orden.estado == "Programada" # Solo mandamos las pendientes
+        models.Orden.vehiculo_placa == placa.strip().upper(),
+        models.Orden.estado == "Programada"
     ).all()
-    
+
     resultados = []
     for r in rutas:
-        # Buscamos el teléfono cruzando datos con el directorio de clientes
         cliente = db.query(models.Cliente).filter(models.Cliente.nombre == r.cliente_nombre).first()
         telefono = cliente.telefono if cliente and cliente.telefono else "No registrado"
-        
+        direccion = r.direccion if r.direccion else (cliente.direccion if cliente and cliente.direccion else "Sin dirección")
+
         resultados.append({
             "numero_rm": r.numero_rm,
             "cliente_nombre": r.cliente_nombre,
-            "sitio": r.sitio,
-            "direccion": r.direccion,
+            "sitio": r.sitio or "",
+            "direccion": direccion,
             "estado": r.estado,
             "cantidad_unidades": r.cantidad_unidades,
-            "telefono": telefono
+            "telefono": telefono,
+            "linea_servicio": r.linea_servicio if r.linea_servicio else "Aseo Sanitario"
         })
     return resultados
-
-# Añade esta ruta nueva. Aquí es donde Android manda el JSON final.
-# Asegúrate de importar Request en la parte de arriba si no lo tienes:
-# from fastapi import Request, HTTPException
-
-# 1. Creamos el Molde Exacto de lo que envía Android
-class SyncRemisionPayload(BaseModel):
-    id: str
-    numero_rm: str
-    sucursal: str
-    cliente: str
-    sitio: str
-    contacto: str
-    vehiculo_placa: str
-    estado: str
-    hora_inicial: str
-    hora_final: str
-    fotos: List[Dict[str, Any]]
-    firmas: List[Dict[str, Any]]
-
