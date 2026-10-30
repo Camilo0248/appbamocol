@@ -1,13 +1,14 @@
-from fastapi import FastAPI, Depends, BackgroundTasks, File, UploadFile, Form, HTTPException, Request
+from fastapi import FastAPI, Depends, BackgroundTasks, File, UploadFile, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import Response, StreamingResponse
 from typing import List
 from sqlalchemy.orm import Session
-from sqlalchemy import or_
+from sqlalchemy import or_, text
 from contextlib import asynccontextmanager
 from datetime import datetime
 import os
+import re
 import base64
 import uuid
 import hashlib
@@ -22,7 +23,6 @@ import schemas
 from database import engine, get_db, SessionLocal
 import pdf_generator
 
-# Crear carpetas necesarias
 os.makedirs("uploads/fotos", exist_ok=True)
 os.makedirs("uploads/firmas", exist_ok=True)
 os.makedirs("uploads/pdfs", exist_ok=True)
@@ -36,6 +36,67 @@ EMAIL_PASSWORD = "Bamocolnotificaciones"
 # --- 2 CORREOS FIJOS DE LA EMPRESA ---
 CORREO_AUX_OPERATIVO = "operaciones@bamocol.com"
 CORREO_CARTERA = "cartera@bamocol.com"
+
+BASE_CONSECUTIVOS_CO = {
+    "001": 139574,
+    "002": 1,
+    "005": 1,
+    "006": 1
+}
+
+
+def normalizar_co(valor) -> str:
+    if not valor:
+        return "001"
+    limpio = str(valor).strip().split(".")[0]
+    limpio = re.sub(r'[^0-9]', '', limpio)
+    if not limpio:
+        return "001"
+    return limpio.zfill(3)
+
+
+def normalizar_formato_rm(valor_rm) -> str:
+    """Asegura que cualquier RM (manual o desde Excel Siesa) tenga formato estándar RM-XXXXXXXX."""
+    if not valor_rm:
+        return ""
+    limpio = str(valor_rm).strip().upper().split(".")[0]
+    if not limpio or limpio == "NAN":
+        return ""
+    m = re.search(r'(\d+)$', limpio)
+    if m:
+        return f"RM-{int(m.group(1)):08d}"
+    if not limpio.startswith("RM-"):
+        return f"RM-{limpio}"
+    return limpio
+
+
+def calcular_siguiente_rm_por_co(db: Session, co: str):
+    co_norm = normalizar_co(co)
+    ordenes_co = db.query(models.Orden.numero_rm).filter(models.Orden.centro_operacion == co_norm).all()
+    max_num = 0
+    ultimo_rm_str = None
+
+    for (num_rm,) in ordenes_co:
+        if num_rm:
+            m = re.search(r'(\d+)$', num_rm)
+            if m:
+                n = int(m.group(1))
+                if n > max_num:
+                    max_num = n
+                    ultimo_rm_str = num_rm
+
+    if max_num == 0:
+        sig_num = BASE_CONSECUTIVOS_CO.get(co_norm, 1)
+    else:
+        sig_num = max_num + 1
+
+    return {
+        "centro_operacion": co_norm,
+        "ultimo_rm": ultimo_rm_str,
+        "ultimo_numero": max_num,
+        "siguiente_numero": sig_num,
+        "siguiente_rm": f"RM-{sig_num:08d}"
+    }
 
 
 def cifrar_password(password: str) -> str:
@@ -52,7 +113,9 @@ def enviar_correo_generico(destinatarios: List[str], asunto: str, cuerpo: str, r
 
     try:
         msg = EmailMessage()
-        msg["Subject"] = asunto
+        # Limpiamos saltos de línea del asunto para evitar errores de cabecera SMTP
+        asunto_limpio = " ".join(asunto.splitlines()).strip()
+        msg["Subject"] = asunto_limpio
         msg["From"] = EMAIL_SENDER
         msg["To"] = ", ".join(destinatarios_limpios)
         msg.set_content(cuerpo)
@@ -70,7 +133,7 @@ def enviar_correo_generico(destinatarios: List[str], asunto: str, cuerpo: str, r
         with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT) as server:
             server.login(EMAIL_SENDER, EMAIL_PASSWORD)
             server.send_message(msg)
-        print(f"[OK] Correo '{asunto}' enviado a: {destinatarios_limpios}")
+        print(f"[OK] Correo '{asunto_limpio}' enviado a: {destinatarios_limpios}")
     except Exception as e:
         print(f"[ERROR] Falló envío de correo '{asunto}': {e}")
 
@@ -81,7 +144,7 @@ def enviar_correo_pdf_background(ruta_pdf: str, numero_rm: str, cliente_nombre: 
 
 Adjuntamos el soporte digital en formato PDF para la remisión {numero_rm} del cliente {cliente_nombre}, cerrada el {fecha_str}.
 
-Este documento incluye el registro de actividades, cantidades ejecutadas, firma de conformidad y evidencia fotográfica georreferenciada.
+Este documento incluye el registro de actividades, cuadrilla operativa (conductores y auxiliares), firma de conformidad y evidencia fotográfica georreferenciada.
 
 Atentamente,
 Dirección de Operaciones BAMOCOL S.A.
@@ -104,9 +167,23 @@ def guardar_archivo_base64(datos_base64: str, carpeta: str, extension: str = "jp
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     models.Base.metadata.create_all(bind=engine)
-    # Crear usuario ADMIN por defecto si la tabla de usuarios está vacía
     db = SessionLocal()
     try:
+        migraciones = [
+            "ALTER TABLE ordenes ADD COLUMN centro_operacion VARCHAR DEFAULT '001'",
+            "ALTER TABLE ordenes ADD COLUMN conductores VARCHAR DEFAULT ''",
+            "ALTER TABLE ordenes ADD COLUMN auxiliares VARCHAR DEFAULT ''",
+            "ALTER TABLE remisiones ADD COLUMN centro_operacion VARCHAR DEFAULT '001'",
+            "ALTER TABLE remisiones ADD COLUMN conductores VARCHAR DEFAULT ''",
+            "ALTER TABLE remisiones ADD COLUMN auxiliares VARCHAR DEFAULT ''"
+        ]
+        for sql in migraciones:
+            try:
+                db.execute(text(sql))
+                db.commit()
+            except Exception:
+                db.rollback()
+
         admin_existe = db.query(models.Usuario).first()
         if not admin_existe:
             admin_inicial = models.Usuario(
@@ -119,13 +196,12 @@ async def lifespan(app: FastAPI):
             )
             db.add(admin_inicial)
             db.commit()
-            print("[OK] Usuario maestro creado -> Usuario: admin | Clave: bamocol2026")
     finally:
         db.close()
     yield
 
 
-app = FastAPI(title="BAMOCOL - API Backend v2.0", lifespan=lifespan)
+app = FastAPI(title="BAMOCOL - API Backend v2.2", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -167,7 +243,6 @@ def iniciar_sesion(credenciales: schemas.LoginRequest, db: Session = Depends(get
 
 @app.post("/api/auth/recuperar")
 def recuperar_usuario_y_clave(req: schemas.RecuperarRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    """Envía al correo registrado el recordatorio del nombre de usuario y una contraseña temporal."""
     correo_limpio = req.correo.strip().lower()
     usuario = db.query(models.Usuario).filter(models.Usuario.correo.ilike(correo_limpio)).first()
 
@@ -262,18 +337,33 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
         datos = await request.json()
         numero_rm = datos.get("numero_rm")
         cliente = datos.get("cliente", "Sin Cliente")
-        vehiculo_placa = datos.get("vehiculo_placa", "LFL553")
+        vehiculo_placa = (datos.get("vehiculo_placa") or "LFL553").strip().upper()
         linea_servicio = datos.get("linea_servicio", "Aseo Sanitario")
         hora_final_str = datos.get("hora_final", "")
 
         if not numero_rm:
             raise HTTPException(status_code=400, detail="Falta el número de RM")
 
-        orden = db.query(models.Orden).filter(models.Orden.numero_rm == numero_rm).first()
+        # Buscamos la orden priorizando cruce exacto con placa para heredar su C.O. real
+        orden = db.query(models.Orden).filter(
+            models.Orden.numero_rm == numero_rm,
+            models.Orden.vehiculo_placa == vehiculo_placa
+        ).first()
+        if not orden:
+            orden = db.query(models.Orden).filter(models.Orden.numero_rm == numero_rm).first()
+
+        co_actual = normalizar_co(orden.centro_operacion if orden and orden.centro_operacion else datos.get("centro_operacion", "001"))
+        conductores_str = datos.get("conductores", "").strip() or (orden.conductores if orden and orden.conductores else "")
+        auxiliares_str = datos.get("auxiliares", "").strip() or (orden.auxiliares if orden and orden.auxiliares else "")
+
         if orden:
             orden.estado = "Cerrada"
             if orden.linea_servicio:
                 linea_servicio = orden.linea_servicio
+            if conductores_str:
+                orden.conductores = conductores_str
+            if auxiliares_str:
+                orden.auxiliares = auxiliares_str
 
         existe = db.query(models.Remision).filter(models.Remision.numero_rm == numero_rm).first()
         if existe:
@@ -284,7 +374,7 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
         try:
             if hora_final_str:
                 h_final = datetime.fromisoformat(hora_final_str)
-        except:
+        except Exception:
             pass
 
         nota_operario = datos.get("observaciones", "").strip()
@@ -310,11 +400,14 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
         nueva_remision = models.Remision(
             id=remision_id,
             numero_rm=numero_rm,
+            centro_operacion=co_actual,
             sucursal=datos.get("sucursal", "CALI"),
             cliente=cliente,
             sitio=datos.get("sitio", ""),
             contacto=datos.get("contacto", "Cliente en Campo"),
             vehiculo_placa=vehiculo_placa,
+            conductores=conductores_str,
+            auxiliares=auxiliares_str,
             hora_inicial=h_final,
             hora_final=h_final,
             observaciones=observaciones_txt,
@@ -375,9 +468,11 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
             )
             nueva_remision.firmas.append(firma_db)
 
+        # Generamos el PDF que consolida fotos, marcas de agua y firma como backup definitivo
         ruta_pdf_generado = pdf_generator.crear_pdf_remision(nueva_remision, linea_servicio)
         nueva_remision.pdf_url = ruta_pdf_generado
 
+        # Eliminamos las imágenes temporales del disco para optimizar el almacenamiento del servidor
         for ruta_temp in archivos_temporales:
             if ruta_temp and os.path.exists(ruta_temp):
                 try:
@@ -416,8 +511,8 @@ def listar_remisiones(db: Session = Depends(get_db)):
 
 @app.get("/api/remisiones/exportar_excel")
 def exportar_excel_conciliacion(fecha_desde: str = "", fecha_hasta: str = "", db: Session = Depends(get_db)):
-    """Exporta un archivo Excel (.xlsx) con el detalle ejecutado para conciliar y facturar en Siesa."""
     remisiones = db.query(models.Remision).order_by(models.Remision.hora_final.desc()).all()
+    ordenes_dict = {o.numero_rm: o for o in db.query(models.Orden).all()}
     filas = []
 
     for r in remisiones:
@@ -427,18 +522,22 @@ def exportar_excel_conciliacion(fecha_desde: str = "", fecha_hasta: str = "", db
         if fecha_hasta and fecha_cierre_str > fecha_hasta:
             continue
 
-        orden_orig = db.query(models.Orden).filter(models.Orden.numero_rm == r.numero_rm).first()
+        orden_orig = ordenes_dict.get(r.numero_rm)
         pedido_siesa = orden_orig.pedido_documento if orden_orig else ""
+        co_str = r.centro_operacion or (orden_orig.centro_operacion if orden_orig else "001")
         linea = orden_orig.linea_servicio if orden_orig else ("Aseo Industrial" if "Industrial" in (r.observaciones or "") else "Aseo Sanitario")
         unidades_prog = orden_orig.cantidad_unidades if orden_orig else 1
 
         filas.append({
+            "C.O.": co_str,
             "N° Remisión (RM)": r.numero_rm,
             "Pedido Siesa": pedido_siesa,
             "Fecha/Hora Cierre": r.hora_final.strftime('%Y-%m-%d %H:%M') if r.hora_final else "",
             "Línea de Servicio": linea,
             "Cliente": r.cliente,
             "Placa Vehículo": r.vehiculo_placa,
+            "Conductor(es)": r.conductores or "No registrado",
+            "Auxiliar(es) Operativo(s)": r.auxiliares or "No registrado",
             "Cant. Programada Siesa": unidades_prog,
             "Detalle Ejecutado / Novedades": r.observaciones or "",
             "Recibido Por": r.contacto or "",
@@ -549,33 +648,43 @@ def listar_ordenes(db: Session = Depends(get_db)):
     return db.query(models.Orden).order_by(models.Orden.id.desc()).all()
 
 
+@app.get("/api/ordenes/siguiente_rm/{co}")
+def obtener_siguiente_rm_co(co: str, db: Session = Depends(get_db)):
+    """Devuelve el consecutivo sugerido para el Centro de Operación (001, 002, 005, 006)."""
+    return calcular_siguiente_rm_por_co(db, co)
+
+
 @app.post("/api/ordenes", response_model=schemas.OrdenResponse)
 def crear_orden_manual(orden: schemas.OrdenCreate, db: Session = Depends(get_db)):
-    if orden.numero_rm and orden.numero_rm.strip():
-        rm_limpio = orden.numero_rm.strip().upper()
-        if not rm_limpio.startswith("RM-"):
-            rm_limpio = f"RM-{rm_limpio}"
-        orden.numero_rm = rm_limpio
+    co_norm = normalizar_co(orden.centro_operacion)
+    orden.centro_operacion = co_norm
 
-        existe = db.query(models.Orden).filter(models.Orden.numero_rm == orden.numero_rm).first()
-        if existe:
-            raise HTTPException(status_code=400, detail=f"El {orden.numero_rm} ya existe (Estado: {existe.estado}) y no se puede reutilizar.")
+    info_sig = calcular_siguiente_rm_por_co(db, co_norm)
+
+    if orden.numero_rm and orden.numero_rm.strip():
+        orden.numero_rm = normalizar_formato_rm(orden.numero_rm)
     else:
-        last_rm = db.query(models.Orden).filter(models.Orden.numero_rm.like("RM-%")).order_by(models.Orden.numero_rm.desc()).first()
-        if last_rm:
-            try:
-                num = int(last_rm.numero_rm.split("-")[1])
-                orden.numero_rm = f"RM-{num + 1:08d}"
-            except:
-                orden.numero_rm = "RM-00139574"
-        else:
-            orden.numero_rm = "RM-00139574"
+        orden.numero_rm = info_sig["siguiente_rm"]
+
+    existe = db.query(models.Orden).filter(
+        models.Orden.numero_rm == orden.numero_rm,
+        models.Orden.centro_operacion == co_norm
+    ).first()
+    if existe:
+        raise HTTPException(
+            status_code=400,
+            detail=f"El {orden.numero_rm} ya existe en el C.O. {co_norm} (Estado: {existe.estado}) y no se puede reutilizar."
+        )
 
     db_orden = models.Orden(**orden.dict())
-    db.add(db_orden)
-    db.commit()
-    db.refresh(db_orden)
-    return db_orden
+    try:
+        db.add(db_orden)
+        db.commit()
+        db.refresh(db_orden)
+        return db_orden
+    except Exception:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"El consecutivo {orden.numero_rm} ya está en uso.")
 
 
 @app.put("/api/ordenes/{orden_id}", response_model=schemas.OrdenResponse)
@@ -584,12 +693,15 @@ def editar_orden_pendiente(orden_id: int, datos: schemas.OrdenCreate, db: Sessio
     if not orden:
         raise HTTPException(status_code=404, detail="Orden no encontrada")
 
+    orden.centro_operacion = normalizar_co(datos.centro_operacion)
     orden.fecha = datos.fecha
     orden.linea_servicio = datos.linea_servicio
     orden.cliente_nombre = datos.cliente_nombre
     orden.sitio = datos.sitio or ""
     orden.direccion = datos.direccion or ""
     orden.vehiculo_placa = (datos.vehiculo_placa or "").strip().upper()
+    orden.conductores = (datos.conductores or "").strip()
+    orden.auxiliares = (datos.auxiliares or "").strip()
     orden.cantidad_unidades = datos.cantidad_unidades
 
     db.commit()
@@ -605,7 +717,7 @@ def anular_orden(orden_id: int, db: Session = Depends(get_db)):
 
     orden.estado = "Anulada"
     db.commit()
-    return {"mensaje": f"Remisión {orden.numero_rm} anulada. El consecutivo quedó quemado permanentemente."}
+    return {"mensaje": f"Remisión {orden.numero_rm} (C.O. {orden.centro_operacion}) anulada. El consecutivo quedó quemado permanentemente."}
 
 
 @app.post("/api/ordenes/importar")
@@ -627,15 +739,17 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
         clientes_nuevos = 0
 
         for rm, group in df.groupby("Nro documento"):
-            rm_str = str(rm).strip()
-            if not rm_str or rm_str.lower() == "nan":
+            rm_str = normalizar_formato_rm(rm)
+            if not rm_str:
                 continue
+
+            primera_fila = group.iloc[0]
+            co_fila = normalizar_co(primera_fila.get("C.O.", "001"))
 
             existe = db.query(models.Orden).filter(models.Orden.numero_rm == rm_str).first()
             if existe:
                 continue
 
-            primera_fila = group.iloc[0]
             fecha_limpia = str(primera_fila.get("Fecha", ""))[:10]
             nombre_cliente = str(primera_fila.get("Razón social cliente despacho", "Sin Cliente")).strip()
             placa = str(primera_fila.get("PLACA 1", "")).strip().upper()
@@ -678,10 +792,11 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
                     cantidad_unidades = int(pd.to_numeric(group["Cantidad"], errors="coerce").fillna(1).sum())
                 else:
                     cantidad_unidades = int(pd.to_numeric(group["Cantidad"], errors="coerce").fillna(1).max())
-            except:
+            except Exception:
                 cantidad_unidades = 1
 
             nueva_orden = models.Orden(
+                centro_operacion=co_fila,
                 numero_rm=rm_str,
                 pedido_documento=pedido_doc,
                 fecha=fecha_limpia,
@@ -690,6 +805,8 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
                 sitio=sitio_resumen,
                 direccion=direccion_cliente,
                 vehiculo_placa=placa,
+                conductores="",
+                auxiliares="",
                 cantidad_unidades=cantidad_unidades,
                 estado="Programada"
             )
@@ -697,7 +814,7 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
             ordenes_creadas += 1
 
         db.commit()
-        return {"mensaje": f"Se importaron {ordenes_creadas} rutas de Siesa ({clientes_nuevos} clientes nuevos auto-registrados)."}
+        return {"mensaje": f"Se importaron {ordenes_creadas} rutas de Siesa ({clientes_nuevos} clientes nuevos auto-registrados). El consecutivo de cada C.O. fue actualizado."}
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=f"Error leyendo el Excel: {str(e)}")
@@ -717,6 +834,7 @@ def descargar_ruta_conductor(placa: str, db: Session = Depends(get_db)):
         direccion = r.direccion if r.direccion else (cliente.direccion if cliente and cliente.direccion else "Sin dirección")
 
         resultados.append({
+            "centro_operacion": r.centro_operacion or "001",
             "numero_rm": r.numero_rm,
             "cliente_nombre": r.cliente_nombre,
             "sitio": r.sitio or "",
@@ -724,6 +842,8 @@ def descargar_ruta_conductor(placa: str, db: Session = Depends(get_db)):
             "estado": r.estado,
             "cantidad_unidades": r.cantidad_unidades,
             "telefono": telefono,
+            "conductores": r.conductores or "",
+            "auxiliares": r.auxiliares or "",
             "linea_servicio": r.linea_servicio if r.linea_servicio else "Aseo Sanitario"
         })
     return resultados

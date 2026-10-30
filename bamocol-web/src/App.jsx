@@ -2,10 +2,17 @@ import { useState, useEffect } from 'react'
 import Select from 'react-select'
 import './index.css'
 
-const API_BASE = 'http://127.0.0.1:8000'
+// Detecta automáticamente la IP/Dominio desde cualquier red o variable de entorno
+const API_BASE = import.meta.env.VITE_API_URL || `${window.location.protocol}//${window.location.hostname}:8000`
+
+const LISTA_CO = [
+  { codigo: '001', nombre: '001 - Cali' },
+  { codigo: '002', nombre: '002 - Bogotá' },
+  { codigo: '005', nombre: '005 - Aguachica' },
+  { codigo: '006', nombre: '006 - Aguachica' }
+]
 
 function App() {
-  // --- Estado de Sesión y Autenticación ---
   const [usuarioActivo, setUsuarioActivo] = useState(() => {
     const guardado = localStorage.getItem('bamocol_user')
     return guardado ? JSON.parse(guardado) : null
@@ -17,10 +24,10 @@ function App() {
 
   const [vistaActual, setVistaActual] = useState('ordenes')
 
-  // --- Estado para Modal Moderno Centrado (Reemplaza alert y window.confirm) ---
+  // --- Modal Moderno Centrado ---
   const [modal, setModal] = useState({
     abierto: false,
-    tipo: 'exito', // 'exito', 'error', 'confirmar'
+    tipo: 'exito',
     titulo: '',
     mensaje: '',
     onConfirmar: null
@@ -44,21 +51,39 @@ function App() {
     setModal({ abierto: false, tipo: 'exito', titulo: '', mensaje: '', onConfirmar: null })
   }
 
-  // Estados para Órdenes y Remisiones
+  // Estados para Órdenes, Consecutivo Híbrido por C.O. y Remisiones
   const [ordenes, setOrdenes] = useState([])
   const [remisiones, setRemisiones] = useState([])
   const [cargandoOrdenes, setCargandoOrdenes] = useState(false)
   const [importandoExcel, setImportandoExcel] = useState(false)
   const [busquedaRM, setBusquedaRM] = useState('')
+  const [filtroCO, setFiltroCO] = useState('')
   const [fechaDesde, setFechaDesde] = useState('')
   const [fechaHasta, setFechaHasta] = useState('')
   const [ordenEditandoId, setOrdenEditandoId] = useState(null)
 
-  const [nuevaOrden, setNuevaOrden] = useState({
-    numero_rm: '', fecha: '', linea_servicio: 'Aseo Sanitario', cliente_nombre: '', sitio: '', direccion: '', vehiculo_placa: '', cantidad_unidades: 1
+  const [rmManualDesbloqueado, setRmManualDesbloqueado] = useState(false)
+  const [infoConsecutivoCO, setInfoConsecutivoCO] = useState({
+    siguiente_rm: 'RM-00139574',
+    siguiente_numero: 139574,
+    ultimo_rm: null
   })
 
-  // Estados para Clientes y Edición
+  const [nuevaOrden, setNuevaOrden] = useState({
+    centro_operacion: '001',
+    numero_rm: '',
+    fecha: '',
+    linea_servicio: 'Aseo Sanitario',
+    cliente_nombre: '',
+    sitio: '',
+    direccion: '',
+    vehiculo_placa: '',
+    conductores: '',
+    auxiliares: '',
+    cantidad_unidades: 1
+  })
+
+  // Estados para Clientes
   const [clientes, setClientes] = useState([])
   const [cargandoClientes, setCargandoClientes] = useState(false)
   const [busquedaCliente, setBusquedaCliente] = useState('')
@@ -74,7 +99,7 @@ function App() {
     placa: '', sucursal: 'CALI', marca: '', linea_vehiculo: '', tipo: 'Bañero', capacidad_desechos_m3: 0, capacidad_agua_m3: 0
   })
 
-  // Estados para Gestión de Usuarios (Rol ADMIN) y Cambio de Clave
+  // Estados para Usuarios
   const [usuarios, setUsuarios] = useState([])
   const [nuevoUsuario, setNuevoUsuario] = useState({
     username: '', nombre_completo: '', correo: '', password: '', rol: 'OPERACIONES'
@@ -89,7 +114,25 @@ function App() {
     if (vistaActual === 'usuarios' && usuarioActivo.rol === 'ADMIN') cargarUsuarios()
   }, [vistaActual, usuarioActivo])
 
-  // --- Funciones de Login y Recuperación ---
+  // Consultar automáticamente el consecutivo del C.O. activo cuando no se está editando una orden
+  useEffect(() => {
+    if (!usuarioActivo || ordenEditandoId) return
+    consultarSiguienteRmPorCO(nuevaOrden.centro_operacion)
+  }, [nuevaOrden.centro_operacion, ordenEditandoId, usuarioActivo])
+
+  const consultarSiguienteRmPorCO = (coCodigo) => {
+    fetch(`${API_BASE}/api/ordenes/siguiente_rm/${coCodigo}`)
+      .then(r => r.ok ? r.json() : null)
+      .then(data => {
+        if (data) {
+          setInfoConsecutivoCO(data)
+          setNuevaOrden(prev => ({ ...prev, numero_rm: data.siguiente_rm }))
+          setRmManualDesbloqueado(false)
+        }
+      })
+      .catch(() => {})
+  }
+
   const manejarLogin = (e) => {
     e.preventDefault()
     setProcesandoAuth(true)
@@ -150,6 +193,9 @@ function App() {
       setOrdenes(Array.isArray(resOrd) ? resOrd : [])
       setClientes(Array.isArray(resCli) ? resCli : [])
       setVehiculos(Array.isArray(resVeh) ? resVeh : [])
+      if (!ordenEditandoId) {
+        consultarSiguienteRmPorCO(nuevaOrden.centro_operacion)
+      }
     } catch (e) {
       console.error("Error cargando tablero:", e)
     }
@@ -196,12 +242,7 @@ function App() {
       .finally(() => { setImportandoExcel(false); e.target.value = "" })
   }
 
-  const manejarEnvioOrdenManual = (e) => {
-    e.preventDefault()
-    if (!nuevaOrden.cliente_nombre) {
-      mostrarNotificacion("Falta Cliente", "Por favor busca y selecciona un cliente para programar la ruta.", "error")
-      return
-    }
+  const guardarOrdenEnServidor = () => {
     const url = ordenEditandoId ? `${API_BASE}/api/ordenes/${ordenEditandoId}` : `${API_BASE}/api/ordenes`
     const metodo = ordenEditandoId ? 'PUT' : 'POST'
 
@@ -219,8 +260,8 @@ function App() {
         mostrarNotificacion(
           ordenEditandoId ? "Orden Actualizada" : "Ruta Programada",
           ordenEditandoId
-            ? `Los cambios en la remisión ${ordenProcesada.numero_rm} fueron guardados exitosamente.`
-            : `La ruta manual ${ordenProcesada.numero_rm} ha sido asignada al vehículo ${ordenProcesada.vehiculo_placa}.`,
+            ? `Los cambios en la remisión ${ordenProcesada.numero_rm} (C.O. ${ordenProcesada.centro_operacion}) fueron guardados.`
+            : `La ruta ${ordenProcesada.numero_rm} (C.O. ${ordenProcesada.centro_operacion}) fue asignada al vehículo ${ordenProcesada.vehiculo_placa}.`,
           "exito"
         )
         cancelarEdicionOrden()
@@ -229,9 +270,31 @@ function App() {
       .catch(err => mostrarNotificacion("No se pudo guardar", err.message, "error"))
   }
 
+  const manejarEnvioOrdenManual = (e) => {
+    e.preventDefault()
+    if (!nuevaOrden.cliente_nombre) {
+      mostrarNotificacion("Falta Cliente", "Por favor busca y selecciona un cliente para programar la ruta.", "error")
+      return
+    }
+
+    // Validación Híbrida: Si el usuario desbloqueó el RM y saltó números respecto al consecutivo del C.O., pedir confirmación
+    if (!ordenEditandoId && rmManualDesbloqueado && nuevaOrden.numero_rm !== infoConsecutivoCO.siguiente_rm) {
+      pedirConfirmacion(
+        `¿Confirmar cambio de consecutivo en C.O. ${nuevaOrden.centro_operacion}?`,
+        `El siguiente consecutivo automático para el C.O. ${nuevaOrden.centro_operacion} es ${infoConsecutivoCO.siguiente_rm}, pero ingresaste manualmente ${nuevaOrden.numero_rm}. ¿Confirmas que este número coincide exactamente con Siesa?`,
+        () => guardarOrdenEnServidor()
+      )
+      return
+    }
+
+    guardarOrdenEnServidor()
+  }
+
   const iniciarEdicionOrden = (ord) => {
     setOrdenEditandoId(ord.id)
+    setRmManualDesbloqueado(false)
     setNuevaOrden({
+      centro_operacion: ord.centro_operacion || '001',
       numero_rm: ord.numero_rm || '',
       fecha: ord.fecha || '',
       linea_servicio: ord.linea_servicio || 'Aseo Sanitario',
@@ -239,19 +302,36 @@ function App() {
       sitio: ord.sitio || '',
       direccion: ord.direccion || '',
       vehiculo_placa: ord.vehiculo_placa || '',
+      conductores: ord.conductores || '',
+      auxiliares: ord.auxiliares || '',
       cantidad_unidades: ord.cantidad_unidades || 1
     })
   }
 
   const cancelarEdicionOrden = () => {
+    const coActual = nuevaOrden.centro_operacion || '001'
     setOrdenEditandoId(null)
-    setNuevaOrden({ numero_rm: '', fecha: '', linea_servicio: 'Aseo Sanitario', cliente_nombre: '', sitio: '', direccion: '', vehiculo_placa: '', cantidad_unidades: 1 })
+    setRmManualDesbloqueado(false)
+    setNuevaOrden({
+      centro_operacion: coActual,
+      numero_rm: infoConsecutivoCO.siguiente_rm || '',
+      fecha: '',
+      linea_servicio: 'Aseo Sanitario',
+      cliente_nombre: '',
+      sitio: '',
+      direccion: '',
+      vehiculo_placa: '',
+      conductores: '',
+      auxiliares: '',
+      cantidad_unidades: 1
+    })
+    consultarSiguienteRmPorCO(coActual)
   }
 
   const anularOrden = (id, numRm) => {
     pedirConfirmacion(
       `¿Anular Remisión ${numRm || ''}?`,
-      "El número de RM quedará quemado permanentemente en el sistema para respetar el consecutivo oficial de Siesa.",
+      "El número de RM quedará quemado permanentemente en ese Centro de Operación para respetar el consecutivo oficial de Siesa.",
       () => {
         fetch(`${API_BASE}/api/ordenes/${id}/anular`, { method: 'PUT' })
           .then(async res => { if (!res.ok) throw new Error("Error anulando la orden"); return res.json() })
@@ -400,7 +480,6 @@ function App() {
       .catch(err => mostrarNotificacion("Error", err.message, "error"))
   }
 
-  // --- Componente Modal Centrado ---
   const renderizarModal = () => {
     if (!modal.abierto) return null
     const esAdvertencia = modal.tipo === 'error' || modal.tipo === 'confirmar'
@@ -441,7 +520,6 @@ function App() {
     )
   }
 
-  // ================= PANTALLA DE LOGIN / RECUPERACIÓN =================
   if (!usuarioActivo) {
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px' }}>
@@ -515,24 +593,29 @@ function App() {
   const puedeEditarOperacion = usuarioActivo.rol === 'ADMIN' || usuarioActivo.rol === 'OPERACIONES'
   const termino = busquedaRM.toLowerCase()
 
-  const ordenesPendientes = ordenes.filter(ord =>
-    ord.estado !== 'Cerrada' &&
-    (ord.numero_rm.toLowerCase().includes(termino) ||
-     ord.cliente_nombre.toLowerCase().includes(termino) ||
-     (ord.vehiculo_placa || '').toLowerCase().includes(termino) ||
-     (ord.pedido_documento || '').toLowerCase().includes(termino))
-  )
+  const ordenesPendientes = ordenes.filter(ord => {
+    const cumpleCO = !filtroCO || (ord.centro_operacion || '001') === filtroCO
+    const cumpleTexto =
+      ord.numero_rm.toLowerCase().includes(termino) ||
+      ord.cliente_nombre.toLowerCase().includes(termino) ||
+      (ord.vehiculo_placa || '').toLowerCase().includes(termino) ||
+      (ord.conductores || '').toLowerCase().includes(termino) ||
+      (ord.pedido_documento || '').toLowerCase().includes(termino)
+    return ord.estado !== 'Cerrada' && cumpleCO && cumpleTexto
+  })
 
   const historialRemisiones = remisiones.filter(rem => {
+    const cumpleCO = !filtroCO || (rem.centro_operacion || '001') === filtroCO
     const coincideTexto =
       rem.numero_rm.toLowerCase().includes(termino) ||
       rem.cliente.toLowerCase().includes(termino) ||
-      (rem.vehiculo_placa || '').toLowerCase().includes(termino)
+      (rem.vehiculo_placa || '').toLowerCase().includes(termino) ||
+      (rem.conductores || '').toLowerCase().includes(termino)
 
     const fechaStr = rem.hora_final ? rem.hora_final.slice(0, 10) : ''
     const cumpleDesde = !fechaDesde || fechaStr >= fechaDesde
     const cumpleHasta = !fechaHasta || fechaStr <= fechaHasta
-    return coincideTexto && cumpleDesde && cumpleHasta
+    return cumpleCO && coincideTexto && cumpleDesde && cumpleHasta
   })
 
   const clientesFiltrados = clientes.filter(cli =>
@@ -597,16 +680,24 @@ function App() {
           {vistaActual === 'ordenes' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               
-              {/* FILTRO DE BÚSQUEDA Y EXPORTACIÓN EXCEL (RESPONSIVE SIN DESBORDARSE) */}
+              {/* FILTRO DE BÚSQUEDA, C.O. Y EXPORTACIÓN EXCEL */}
               <div className="card">
                 <div className="filter-bar">
                   <input 
                     type="text" 
                     className="search-input"
-                    placeholder="🔍 Buscar por N° RM, Pedido, Placa o Cliente..." 
+                    placeholder="🔍 Buscar por RM, Pedido, Placa, Conductor o Cliente..." 
                     value={busquedaRM} 
                     onChange={(e) => setBusquedaRM(e.target.value)} 
                   />
+                  <select
+                    value={filtroCO}
+                    onChange={e => setFiltroCO(e.target.value)}
+                    style={{ width: '155px', flex: '0 0 auto' }}
+                  >
+                    <option value="">Todos los C.O.</option>
+                    {LISTA_CO.map(co => <option key={co.codigo} value={co.codigo}>C.O. {co.nombre}</option>)}
+                  </select>
                   <div className="date-group">
                     <input
                       type="date"
@@ -638,17 +729,36 @@ function App() {
                       {importandoExcel ? 'Procesando Excel...' : '📂 Subir Excel Siesa (.xlsx)'}
                       <input type="file" accept=".xlsx, .xls" style={{ display: 'none' }} onChange={manejarImportacionExcel} disabled={importandoExcel} />
                     </label>
-                    <span className="muted small">Auto-registra clientes nuevos y detecta MT3, HRS, UND o Baños.</span>
+                    <span className="muted small" style={{ textAlign: 'center' }}>
+                      Lee automáticamente el <b>C.O. (001, 002, 005, 006)</b>, auto-registra clientes y detecta MT3, HRS, UND o Baños.
+                    </span>
                   </div>
                   
-                  {/* FORMULARIO MANUAL O EDICIÓN */}
+                  {/* FORMULARIO MANUAL CON CONSECUTIVO HÍBRIDO POR C.O. Y CUADRILLA */}
                   <div className="card" style={{ overflow: 'visible' }}>
-                    <div className="lbl">
-                      {ordenEditandoId ? `✏️ Editando / Reasignando ${nuevaOrden.numero_rm}` : 'Programar Ruta Manual'}
+                    <div className="row">
+                      <div className="lbl">
+                        {ordenEditandoId ? `✏️ Editando ${nuevaOrden.numero_rm}` : 'Programar Ruta Manual (Híbrido Siesa)'}
+                      </div>
+                      {!ordenEditandoId && (
+                        <span className="muted small">
+                          Último en C.O. {nuevaOrden.centro_operacion}: <b>{infoConsecutivoCO.ultimo_rm || 'Ninguno'}</b>
+                        </span>
+                      )}
                     </div>
                     <form onSubmit={manejarEnvioOrdenManual} style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                       
+                      {/* Fila 1: Centro de Operación + Línea de Servicio */}
                       <div style={{ display: 'flex', gap: '8px' }}>
+                        <select
+                          required
+                          value={nuevaOrden.centro_operacion}
+                          onChange={e => setNuevaOrden({ ...nuevaOrden, centro_operacion: e.target.value })}
+                          style={{ flex: 1, fontWeight: '700' }}
+                        >
+                          {LISTA_CO.map(co => <option key={co.codigo} value={co.codigo}>C.O. {co.nombre}</option>)}
+                        </select>
+
                         <select 
                           required 
                           value={nuevaOrden.linea_servicio} 
@@ -658,17 +768,38 @@ function App() {
                           <option value="Aseo Sanitario">🚽 Aseo Sanitario</option>
                           <option value="Aseo Industrial">🏭 Aseo Industrial</option>
                         </select>
-
-                        <input 
-                          type="text" 
-                          placeholder="RM Siesa (Ej: RM-00139900)" 
-                          value={nuevaOrden.numero_rm} 
-                          disabled={!!ordenEditandoId}
-                          onChange={e => setNuevaOrden({...nuevaOrden, numero_rm: e.target.value.toUpperCase()})} 
-                          style={{ flex: 1 }}
-                        />
                       </div>
 
+                      {/* Fila 2: Consecutivo RM Automático con Candado Desbloqueable */}
+                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                        <input 
+                          type="text" 
+                          className="mono"
+                          placeholder="RM Siesa" 
+                          value={nuevaOrden.numero_rm} 
+                          disabled={!!ordenEditandoId || !rmManualDesbloqueado}
+                          onChange={e => setNuevaOrden({...nuevaOrden, numero_rm: e.target.value.toUpperCase()})} 
+                          style={{ flex: 1, fontWeight: '700' }}
+                        />
+                        {!ordenEditandoId && (
+                          <button
+                            type="button"
+                            className="btn sec sm"
+                            onClick={() => {
+                              if (rmManualDesbloqueado) {
+                                setNuevaOrden({ ...nuevaOrden, numero_rm: infoConsecutivoCO.siguiente_rm })
+                              }
+                              setRmManualDesbloqueado(!rmManualDesbloqueado)
+                            }}
+                            title="Desbloquear solo si necesitas alinear el consecutivo con un salto en Siesa"
+                            style={{ whiteSpace: 'nowrap', padding: '0 10px' }}
+                          >
+                            {rmManualDesbloqueado ? '🔒 Usar Automático' : '🔓 Ajustar RM'}
+                          </button>
+                        )}
+                      </div>
+
+                      {/* Fila 3: Buscador de Cliente */}
                       <Select 
                         options={opcionesClientes}
                         placeholder="Buscar y seleccionar cliente..."
@@ -696,6 +827,7 @@ function App() {
                         }}
                       />
 
+                      {/* Fila 4: Dirección y Placa */}
                       <div style={{ display: 'flex', gap: '8px' }}>
                         <input 
                           type="text" 
@@ -718,6 +850,25 @@ function App() {
                         </datalist>
                       </div>
 
+                      {/* Fila 5: Conductor(es) y Auxiliar(es) Operativo(s) (Opcionales en programación, confirmados en App) */}
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        <input
+                          type="text"
+                          placeholder="Conductor(es) (Ej: Juan Pérez, Mario Ruiz)"
+                          value={nuevaOrden.conductores}
+                          onChange={e => setNuevaOrden({ ...nuevaOrden, conductores: e.target.value })}
+                          style={{ flex: 1 }}
+                        />
+                        <input
+                          type="text"
+                          placeholder="Auxiliar(es) (Ej: Carlos Soto, Luis Mina)"
+                          value={nuevaOrden.auxiliares}
+                          onChange={e => setNuevaOrden({ ...nuevaOrden, auxiliares: e.target.value })}
+                          style={{ flex: 1 }}
+                        />
+                      </div>
+
+                      {/* Fila 6: Fecha y Cantidad */}
                       <div style={{ display: 'flex', gap: '8px' }}>
                         <input type="date" required value={nuevaOrden.fecha} onChange={e => setNuevaOrden({...nuevaOrden, fecha: e.target.value})} style={{ flex: 2 }} />
                         <input type="number" min="1" placeholder="Cant." required value={nuevaOrden.cantidad_unidades} onChange={e => setNuevaOrden({...nuevaOrden, cantidad_unidades: parseInt(e.target.value) || 1})} style={{ flex: 1 }} />
@@ -744,12 +895,16 @@ function App() {
                 {cargandoOrdenes ? <div className="muted small">Cargando...</div> : (
                   <div style={{ overflowX: 'auto' }}>
                     <table>
-                      <thead><tr><th>N° RM / Pedido</th><th>Fecha</th><th>Cliente / Detalle</th><th>Vehículo / Servicio</th><th>Acciones</th></tr></thead>
+                      <thead><tr><th>C.O. / N° RM</th><th>Fecha</th><th>Cliente / Detalle</th><th>Vehículo / Cuadrilla</th><th>Acciones</th></tr></thead>
                       <tbody>
                         {ordenesPendientes.length === 0 ? <tr><td colSpan="5" className="muted small" style={{textAlign:'center'}}>No hay resultados.</td></tr> : (
                           ordenesPendientes.map(ord => (
                             <tr key={ord.id}>
-                              <td style={{fontWeight: '600'}} className="mono">{ord.numero_rm}<br/><span className="muted small">{ord.pedido_documento || 'Manual'}</span></td>
+                              <td style={{fontWeight: '600'}} className="mono">
+                                <span className="chip" style={{ fontSize: '11px', padding: '2px 7px', marginBottom: '3px' }}>C.O. {ord.centro_operacion || '001'}</span><br/>
+                                {ord.numero_rm}<br/>
+                                <span className="muted small">{ord.pedido_documento || 'Manual'}</span>
+                              </td>
                               <td>{ord.fecha}</td>
                               <td>
                                 <b>{ord.cliente_nombre}</b>
@@ -757,10 +912,12 @@ function App() {
                                 {ord.sitio && <div className="muted small">{ord.sitio}</div>}
                               </td>
                               <td className="mono">
-                                {ord.vehiculo_placa}<br/>
-                                <span className="muted small">
-                                  {ord.linea_servicio === 'Aseo Industrial' ? '🏭 Aseo Industrial' : `🚽 ${ord.cantidad_unidades} Baño(s)`}
-                                </span>
+                                <b>{ord.vehiculo_placa}</b> · <span className="muted small">{ord.linea_servicio === 'Aseo Industrial' ? '🏭 Industrial' : `🚽 ${ord.cantidad_unidades} Baño(s)`}</span>
+                                {(ord.conductores || ord.auxiliares) && (
+                                  <div className="muted small" style={{ fontFamily: 'var(--sans)', marginTop: '2px' }}>
+                                    👷 {ord.conductores || 'S/C'} {ord.auxiliares ? `/ Aux: ${ord.auxiliares}` : ''}
+                                  </div>
+                                )}
                               </td>
                               <td>
                                 {ord.estado === 'Anulada' ? (
@@ -783,7 +940,7 @@ function App() {
                 )}
               </div>
 
-              {/* TABLA EJECUTADAS (HISTORIAL + BACKUP PDF + REENVIAR CORREO) */}
+              {/* TABLA EJECUTADAS */}
               <div className="card">
                 <div className="row">
                   <div className="lbl">Historial de Remisiones Ejecutadas (Backup PDFs y Conciliación)</div>
@@ -792,18 +949,29 @@ function App() {
                 {cargandoOrdenes ? <div className="muted small">Cargando...</div> : (
                   <div style={{ overflowX: 'auto' }}>
                     <table>
-                      <thead><tr><th>N° RM</th><th>Cliente / Detalle Ejecutado</th><th>Vehículo</th><th>Fecha Cierre</th><th>Soporte y Envío</th></tr></thead>
+                      <thead><tr><th>C.O. / N° RM</th><th>Cliente / Detalle Ejecutado</th><th>Vehículo / Cuadrilla</th><th>Fecha Cierre</th><th>Soporte y Envío</th></tr></thead>
                       <tbody>
                         {historialRemisiones.length === 0 ? <tr><td colSpan="5" className="muted small" style={{textAlign:'center'}}>No hay remisiones cerradas en este filtro.</td></tr> : (
                           historialRemisiones.map(rem => (
                             <tr key={rem.id}>
-                              <td className="mono" style={{fontWeight: '600'}}>{rem.numero_rm}</td>
+                              <td className="mono" style={{fontWeight: '600'}}>
+                                <span className="chip" style={{ fontSize: '11px', padding: '2px 7px', marginBottom: '3px' }}>C.O. {rem.centro_operacion || '001'}</span><br/>
+                                {rem.numero_rm}
+                              </td>
                               <td>
                                 <b>{rem.cliente}</b>
                                 {rem.observaciones && <div className="muted small">{rem.observaciones}</div>}
                                 {rem.alertas && <div className="small" style={{ color: '#D97706', fontWeight: '600' }}>⚠️ {rem.alertas}</div>}
                               </td>
-                              <td className="mono">{rem.vehiculo_placa}</td>
+                              <td>
+                                <span className="mono" style={{ fontWeight: '600' }}>{rem.vehiculo_placa}</span>
+                                {(rem.conductores || rem.auxiliares) && (
+                                  <div className="muted small">
+                                    👷 <b>Cond:</b> {rem.conductores || 'N/A'}<br/>
+                                    🧤 <b>Aux:</b> {rem.auxiliares || 'N/A'}
+                                  </div>
+                                )}
+                              </td>
                               <td>{rem.hora_final ? new Date(rem.hora_final).toLocaleString() : 'N/A'}</td>
                               <td>
                                 {rem.pdf_url ? (
@@ -930,7 +1098,7 @@ function App() {
                 <form onSubmit={manejarEnvioVehiculo} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                   <div className="grid2">
                     <label className="field">Placa <input required className="mono" value={nuevoVehiculo.placa} onChange={e => setNuevoVehiculo({...nuevoVehiculo, placa: e.target.value.toUpperCase()})} placeholder="VKK768" /></label>
-                    <label className="field">Sucursal <select value={nuevoVehiculo.sucursal} onChange={e => setNuevoVehiculo({...nuevoVehiculo, sucursal: e.target.value})}><option value="CALI">Cali</option><option value="BOGOTA">Bogotá</option></select></label>
+                    <label className="field">Sucursal <select value={nuevoVehiculo.sucursal} onChange={e => setNuevoVehiculo({...nuevoVehiculo, sucursal: e.target.value})}><option value="CALI">001 - Cali</option><option value="BOGOTA">002 - Bogotá</option><option value="AGUACHICA">005/006 - Aguachica</option></select></label>
                   </div>
                   <div className="grid2">
                     <label className="field">Marca <input required value={nuevoVehiculo.marca} onChange={e => setNuevoVehiculo({...nuevoVehiculo, marca: e.target.value})} placeholder="Ej. Chevrolet" /></label>
@@ -977,7 +1145,7 @@ function App() {
             </div>
           )}
 
-          {/* ================= MÓDULO DE USUARIOS Y ROLES (SOLO ADMIN) ================= */}
+          {/* ================= MÓDULO DE USUARIOS Y ROLES ================= */}
           {vistaActual === 'usuarios' && usuarioActivo.rol === 'ADMIN' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <div className="card">
@@ -1028,7 +1196,7 @@ function App() {
             </div>
           )}
 
-          {/* ================= MÓDULO MI CUENTA / CAMBIAR CONTRASEÑA ================= */}
+          {/* ================= MÓDULO MI CUENTA ================= */}
           {vistaActual === 'cuenta' && (
             <div className="card" style={{ maxWidth: '520px' }}>
               <div className="lbl">Actualizar Mi Contraseña</div>

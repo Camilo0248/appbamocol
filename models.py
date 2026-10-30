@@ -7,11 +7,14 @@ class Remision(Base):
 
     id = Column(String, primary_key=True, index=True)
     numero_rm = Column(String, unique=True, index=True)
+    centro_operacion = Column(String, default="001") # 001 Cali, 002 Bogota, 005/006 Aguachica
     sucursal = Column(String)
     cliente = Column(String)
     sitio = Column(String)
     contacto = Column(String)
     vehiculo_placa = Column(String)
+    conductores = Column(String, nullable=True) # Permite 1 o varios conductores
+    auxiliares = Column(String, nullable=True)  # Permite 1 o varios auxiliares
     aux1_id = Column(String, nullable=True)
     aux2_id = Column(String, nullable=True)
     hora_inicial = Column(DateTime)
@@ -34,7 +37,7 @@ class Remision(Base):
     insumos = relationship("RemisionInsumo", back_populates="remision", cascade="all, delete-orphan")
     fotos = relationship("Foto", back_populates="remision", cascade="all, delete-orphan")
     firmas = relationship("Firma", back_populates="remision", cascade="all, delete-orphan")
-    
+
 
 class RemisionServicio(Base):
     __tablename__ = "remision_servicio"
@@ -101,7 +104,6 @@ class Cliente(Base):
     correo = Column(String)
     telefono = Column(String, nullable=True)
     direccion = Column(String, nullable=True)
-    # --- NUEVOS CAMPOS ---
     nombre_comercial = Column(String, nullable=True)
     correo_comercial = Column(String, nullable=True)
 
@@ -112,27 +114,28 @@ class Vehiculo(Base):
     sucursal = Column(String)
     marca = Column(String)
     linea_vehiculo = Column(String)
-    tipo = Column(String) # Ej: Bañero, Septiquero
+    tipo = Column(String)
     capacidad_desechos_m3 = Column(Float)
     capacidad_agua_m3 = Column(Float)
     estado = Column(String, default="Activo") 
-
 
 class Orden(Base):
     __tablename__ = "ordenes"
 
     id = Column(Integer, primary_key=True, index=True)
-    numero_rm = Column(String, unique=True, index=True) # Guarda el RM consecutivo
-    pedido_documento = Column(String, nullable=True) # Guarda el PD de Siesa
+    centro_operacion = Column(String, default="001", index=True) # 001, 002, 005, 006
+    numero_rm = Column(String, unique=True, index=True)
+    pedido_documento = Column(String, nullable=True)
     fecha = Column(String)
     linea_servicio = Column(String)
     cliente_nombre = Column(String)
     sitio = Column(String, nullable=True)
     direccion = Column(String, nullable=True)
     vehiculo_placa = Column(String, nullable=True)
-    cantidad_unidades = Column(Integer, default=1) # Cantidad de baños
-    estado = Column(String, default="Programada") # "Programada", "Cerrada", "Anulada"
-
+    conductores = Column(String, nullable=True) # 1 o más conductores asignados
+    auxiliares = Column(String, nullable=True)  # 1 o más auxiliares asignados
+    cantidad_unidades = Column(Integer, default=1)
+    estado = Column(String, default="Programada")
 
 class Usuario(Base):
     __tablename__ = "usuarios"
@@ -142,5 +145,5 @@ class Usuario(Base):
     nombre_completo = Column(String)
     correo = Column(String, unique=True, index=True)
     password_hash = Column(String)
-    rol = Column(String, default="OPERACIONES") # "ADMIN", "OPERACIONES", "CONSULTA"
+    rol = Column(String, default="OPERACIONES")
     activo = Column(Boolean, default=True)

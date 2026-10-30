@@ -2,7 +2,6 @@ from pydantic import BaseModel
 from typing import List, Optional
 from datetime import datetime
 
-# --- Sub-modelos (Tablas hijas) ---
 class ServicioCreate(BaseModel):
     servicio_id: str
     cantidad: float
@@ -29,7 +28,7 @@ class FotoCreate(BaseModel):
     direccion: Optional[str] = None
     hash_sha256: str
     sospechosa: bool = False
-    base64_data: str # La app móvil enviará la foto codificada en texto
+    base64_data: str
 
 class FirmaCreate(BaseModel):
     rol: str
@@ -40,45 +39,12 @@ class FirmaCreate(BaseModel):
     sin_firma_motivo: Optional[str] = None
     base64_data: Optional[str] = None 
 
-# --- Modelo Principal (El paquete completo) ---
-class RemisionCompletaCreate(BaseModel):
-    id: str
-    numero_rm: str
-    sucursal: str
-    cliente: str
-    sitio: str
-    contacto: str
-    vehiculo_placa: str
-    aux1_id: Optional[str] = None
-    aux2_id: Optional[str] = None
-    hora_inicial: datetime
-    hora_final: datetime
-    lat_inicio: Optional[float] = None
-    lon_inicio: Optional[float] = None
-    distancia_geocerca: Optional[float] = None
-    dano: bool = False
-    descripcion_dano: Optional[str] = None
-    observaciones: Optional[str] = None
-    estado: str
-    alertas: Optional[str] = None
-    correo_cliente: Optional[str] = None
-    correo_comercial: Optional[str] = None
-    correo_supervisor: Optional[str] = None
-    
-    # Relaciones anidadas
-    servicios: List[ServicioCreate] = []
-    unidades: List[UnidadCreate] = []
-    insumos: List[InsumoCreate] = []
-    fotos: List[FotoCreate] = []
-    firmas: List[FirmaCreate] = [] 
-
 class ClienteBase(BaseModel):
     nombre: str
     nit: str
     correo: str
     telefono: Optional[str] = None
     direccion: Optional[str] = None
-    # --- NUEVOS CAMPOS ---
     nombre_comercial: Optional[str] = None
     correo_comercial: Optional[str] = None
 
@@ -87,7 +53,6 @@ class ClienteCreate(ClienteBase):
 
 class ClienteResponse(ClienteBase):
     id: int
-
     class Config:
         from_attributes = True
 
@@ -108,8 +73,8 @@ class VehiculoResponse(VehiculoBase):
     class Config:
         from_attributes = True
 
-
 class OrdenBase(BaseModel):
+    centro_operacion: Optional[str] = "001"
     numero_rm: Optional[str] = None
     pedido_documento: Optional[str] = None
     fecha: str
@@ -118,6 +83,8 @@ class OrdenBase(BaseModel):
     sitio: Optional[str] = ""
     direccion: Optional[str] = ""
     vehiculo_placa: Optional[str] = ""
+    conductores: Optional[str] = ""
+    auxiliares: Optional[str] = ""
     cantidad_unidades: int = 1
     estado: str = "Programada"
 
@@ -129,9 +96,8 @@ class OrdenResponse(OrdenBase):
     class Config:
         from_attributes = True
 
-
 class LoginRequest(BaseModel):
-    identificador: str # Puede ser el username o el correo
+    identificador: str
     password: str
 
 class RecuperarRequest(BaseModel):
