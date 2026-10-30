@@ -28,9 +28,13 @@ class Remision(Base):
     estado = Column(String)
     alertas = Column(String, nullable=True)
     pdf_url = Column(String, nullable=True)
+    
     correo_cliente = Column(String, nullable=True)
     correo_comercial = Column(String, nullable=True)
     correo_supervisor = Column(String, nullable=True)
+    kits_entregados = Column(Integer, default=0)
+    papel_gastado = Column(Integer, default=0)
+    quimico_gastado = Column(Integer, default=0)
     
     servicios = relationship("RemisionServicio", back_populates="remision", cascade="all, delete-orphan")
     unidades = relationship("RemisionUnidad", back_populates="remision", cascade="all, delete-orphan")
@@ -135,6 +139,7 @@ class Orden(Base):
     conductores = Column(String, nullable=True) # 1 o más conductores asignados
     auxiliares = Column(String, nullable=True)  # 1 o más auxiliares asignados
     cantidad_unidades = Column(Integer, default=1)
+    kits_programados = Column(Integer, default=1)
     estado = Column(String, default="Programada")
 
 class Usuario(Base):

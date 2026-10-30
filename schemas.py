@@ -86,6 +86,7 @@ class OrdenBase(BaseModel):
     conductores: Optional[str] = ""
     auxiliares: Optional[str] = ""
     cantidad_unidades: int = 1
+    kits_programados: Optional[int] = 1
     estado: str = "Programada"
 
 class OrdenCreate(OrdenBase):

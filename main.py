@@ -16,6 +16,7 @@ import secrets
 import pandas as pd
 import io
 import smtplib
+import unicodedata
 from email.message import EmailMessage
 
 import models
@@ -33,8 +34,8 @@ SMTP_PORT = 465
 EMAIL_SENDER = "Notificaciones@bamocol.com"
 EMAIL_PASSWORD = "Bamocolnotificaciones"
 
-# --- 2 CORREOS FIJOS DE LA EMPRESA ---
-CORREO_AUX_OPERATIVO = "operaciones@bamocol.com"
+# --- 2 CORREOS ESTRICTAMENTE FIJOS DE LA EMPRESA ---
+CORREO_AUX_OPERATIVO = "aux.operaciones.cali@bamocol.com"
 CORREO_CARTERA = "cartera@bamocol.com"
 
 BASE_CONSECUTIVOS_CO = {
@@ -56,7 +57,6 @@ def normalizar_co(valor) -> str:
 
 
 def normalizar_formato_rm(valor_rm) -> str:
-    """Asegura que cualquier RM (manual o desde Excel Siesa) tenga formato estándar RM-XXXXXXXX."""
     if not valor_rm:
         return ""
     limpio = str(valor_rm).strip().upper().split(".")[0]
@@ -68,6 +68,43 @@ def normalizar_formato_rm(valor_rm) -> str:
     if not limpio.startswith("RM-"):
         return f"RM-{limpio}"
     return limpio
+
+
+def limpiar_celular(valor) -> str:
+    """Limpia celulares traídos de Excel (quita el .0 de números flotantes y espacios)."""
+    if valor is None:
+        return ""
+    texto = str(valor).strip()
+    if texto.endswith(".0"):
+        texto = texto[:-2]
+    if texto.upper() in ["NAN", "NONE", ""]:
+        return ""
+    return texto
+
+
+def extraer_entero_seguro(fila, columnas_posibles, por_defecto=1) -> int:
+    """Busca un número válido en Cantidad o U.M. según cómo venga estructurado el Excel."""
+    for col in columnas_posibles:
+        if col in fila:
+            val = str(fila.get(col, "")).strip()
+            m = re.search(r'(\d+(\.\d+)?)', val)
+            if m:
+                n = int(float(m.group(1)))
+                if n > 0:
+                    return n
+    return por_defecto
+
+
+def obtener_columna_flexible(fila, nombres_posibles: List[str], default: str = "") -> str:
+    """Busca una columna ignorando mayúsculas/minúsculas o puntos finales."""
+    mapa_columnas = {str(k).strip().lower().rstrip('.'): k for k in fila.index}
+    for nombre in nombres_posibles:
+        clave = nombre.strip().lower().rstrip('.')
+        if clave in mapa_columnas:
+            val = str(fila[mapa_columnas[clave]]).strip()
+            if val.upper() != "NAN":
+                return val
+    return default
 
 
 def calcular_siguiente_rm_por_co(db: Session, co: str):
@@ -102,22 +139,77 @@ def calcular_siguiente_rm_por_co(db: Session, co: str):
 def cifrar_password(password: str) -> str:
     return hashlib.sha256(password.encode("utf-8")).hexdigest()
 
+def extraer_correos_validos(texto_correos: str) -> List[str]:
+    """Extrae todos los correos válidos aunque vengan separados por ';', '/', '-' o espacios en Siesa."""
+    if not texto_correos:
+        return []
+    encontrados = re.findall(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', str(texto_correos))
+    limpios = []
+    for c in encontrados:
+        c_clean = c.strip().rstrip('.')
+        if "@" in c_clean and "pendiente@" not in c_clean.lower() and c_clean not in limpios:
+            limpios.append(c_clean)
+    return limpios
+  
+#debo agregar la busqueda inteligente con el nombre para el correo del comercial
+def normalizar_palabras_nombre(texto: str) -> set:
+    """Convierte un nombre en un conjunto de palabras sin tildes ni mayúsculas para comparar sin importar el orden."""
+    if not texto:
+        return set()
+    sin_tildes = ''.join(
+        c for c in unicodedata.normalize('NFKD', str(texto))
+        if not unicodedata.combining(c)
+    )
+    palabras = re.findall(r'[a-zA-Z]{3,}', sin_tildes.lower())
+    return set(palabras)
+
+
+def buscar_correo_comercial_inteligente(nombre_vendedor_siesa: str, usuarios_lista, db: Session = None) -> str:
+    """Cruza el comercial de Siesa con los Usuarios registrados aunque el orden de nombres/apellidos sea distinto."""
+    if not nombre_vendedor_siesa or "BAMOCOL" in nombre_vendedor_siesa.upper():
+        return ""
+
+    palabras_siesa = normalizar_palabras_nombre(nombre_vendedor_siesa)
+    if not palabras_siesa:
+        return ""
+
+    for u in usuarios_lista:
+        if u.username == "admin":
+            continue
+        palabras_usuario = normalizar_palabras_nombre(u.nombre_completo)
+        if not palabras_usuario:
+            continue
+        coincidencias = palabras_siesa.intersection(palabras_usuario)
+        # Si todas las palabras del usuario están en el nombre de Siesa (ej: 'diego' y 'jimenez') o coinciden al menos 2
+        if coincidencias == palabras_usuario or len(coincidencias) >= 2:
+            return u.correo
+
+    if db is not None:
+        otro_cli = db.query(models.Cliente).filter(
+            models.Cliente.nombre_comercial.ilike(nombre_vendedor_siesa.strip()),
+            models.Cliente.correo_comercial != ""
+        ).first()
+        if otro_cli and otro_cli.correo_comercial:
+            return otro_cli.correo_comercial
+
+    return ""
 
 def enviar_correo_generico(destinatarios: List[str], asunto: str, cuerpo: str, ruta_pdf: str = None):
-    destinatarios_limpios = list(set([
-        c.strip() for c in destinatarios
-        if c and "@" in c and "pendiente@" not in c.lower()
-    ]))
-    if not destinatarios_limpios:
+    correos_expandidos = []
+    for item in destinatarios:
+        for correo_valido in extraer_correos_validos(item):
+            if correo_valido not in correos_expandidos:
+                correos_expandidos.append(correo_valido)
+
+    if not correos_expandidos:
         return
 
     try:
         msg = EmailMessage()
-        # Limpiamos saltos de línea del asunto para evitar errores de cabecera SMTP
         asunto_limpio = " ".join(asunto.splitlines()).strip()
         msg["Subject"] = asunto_limpio
         msg["From"] = EMAIL_SENDER
-        msg["To"] = ", ".join(destinatarios_limpios)
+        msg["To"] = ", ".join(correos_expandidos)
         msg.set_content(cuerpo)
 
         if ruta_pdf and os.path.exists(ruta_pdf):
@@ -133,7 +225,7 @@ def enviar_correo_generico(destinatarios: List[str], asunto: str, cuerpo: str, r
         with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT) as server:
             server.login(EMAIL_SENDER, EMAIL_PASSWORD)
             server.send_message(msg)
-        print(f"[OK] Correo '{asunto_limpio}' enviado a: {destinatarios_limpios}")
+        print(f"[OK] Correo '{asunto_limpio}' enviado a: {correos_expandidos}")
     except Exception as e:
         print(f"[ERROR] Falló envío de correo '{asunto}': {e}")
 
@@ -144,7 +236,7 @@ def enviar_correo_pdf_background(ruta_pdf: str, numero_rm: str, cliente_nombre: 
 
 Adjuntamos el soporte digital en formato PDF para la remisión {numero_rm} del cliente {cliente_nombre}, cerrada el {fecha_str}.
 
-Este documento incluye el registro de actividades, cuadrilla operativa (conductores y auxiliares), firma de conformidad y evidencia fotográfica georreferenciada.
+Este documento incluye el registro de actividades, insumos entregados, cuadrilla operativa (conductores y auxiliares), firma de conformidad y evidencia fotográfica georreferenciada.
 
 Atentamente,
 Dirección de Operaciones BAMOCOL S.A.
@@ -173,9 +265,13 @@ async def lifespan(app: FastAPI):
             "ALTER TABLE ordenes ADD COLUMN centro_operacion VARCHAR DEFAULT '001'",
             "ALTER TABLE ordenes ADD COLUMN conductores VARCHAR DEFAULT ''",
             "ALTER TABLE ordenes ADD COLUMN auxiliares VARCHAR DEFAULT ''",
+            "ALTER TABLE ordenes ADD COLUMN kits_programados INTEGER DEFAULT 1",
             "ALTER TABLE remisiones ADD COLUMN centro_operacion VARCHAR DEFAULT '001'",
             "ALTER TABLE remisiones ADD COLUMN conductores VARCHAR DEFAULT ''",
-            "ALTER TABLE remisiones ADD COLUMN auxiliares VARCHAR DEFAULT ''"
+            "ALTER TABLE remisiones ADD COLUMN auxiliares VARCHAR DEFAULT ''",
+            "ALTER TABLE remisiones ADD COLUMN kits_entregados INTEGER DEFAULT 0",
+            "ALTER TABLE remisiones ADD COLUMN papel_gastado INTEGER DEFAULT 0",
+            "ALTER TABLE remisiones ADD COLUMN quimico_gastado INTEGER DEFAULT 0"
         ]
         for sql in migraciones:
             try:
@@ -196,12 +292,21 @@ async def lifespan(app: FastAPI):
             )
             db.add(admin_inicial)
             db.commit()
+            # Auto-vincular correos comerciales de clientes existentes con los usuarios registrados
+        usuarios_actuales = db.query(models.Usuario).all()
+        clientes_sin_correo_com = db.query(models.Cliente).all()
+        for cli in clientes_sin_correo_com:
+            if cli.nombre_comercial and not cli.correo_comercial:
+                correo_det = buscar_correo_comercial_inteligente(cli.nombre_comercial, usuarios_actuales, db)
+                if correo_det:
+                    cli.correo_comercial = correo_det
+        db.commit()
     finally:
         db.close()
     yield
 
 
-app = FastAPI(title="BAMOCOL - API Backend v2.2", lifespan=lifespan)
+app = FastAPI(title="BAMOCOL - API Backend v2.3", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -328,7 +433,7 @@ def eliminar_usuario(usuario_id: int, db: Session = Depends(get_db)):
     return {"mensaje": "Usuario eliminado correctamente."}
 
 
-# ==================== SINCRONIZACIÓN DE REMISIONES Y EXPORTACIÓN EXCEL ====================
+# ==================== SINCRONIZACIÓN DE REMISIONES, KITS E INVENTARIO ====================
 
 @app.post("/api/sync/remision_completa")
 async def recibir_remision_completa(request: Request, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
@@ -344,7 +449,6 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
         if not numero_rm:
             raise HTTPException(status_code=400, detail="Falta el número de RM")
 
-        # Buscamos la orden priorizando cruce exacto con placa para heredar su C.O. real
         orden = db.query(models.Orden).filter(
             models.Orden.numero_rm == numero_rm,
             models.Orden.vehiculo_placa == vehiculo_placa
@@ -377,6 +481,11 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
         except Exception:
             pass
 
+        # Cálculo exacto de Kits de Insumo: 1 Kit = 2 Papeles Higiénicos + 1 Químico
+        kits_entregados = 0
+        papel_gastado = 0
+        quimico_gastado = 0
+
         nota_operario = datos.get("observaciones", "").strip()
         if linea_servicio == "Aseo Industrial":
             m3 = float(datos.get("m3_succionados", 0) or 0)
@@ -387,14 +496,32 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
                 observaciones_txt = f"{observaciones_txt} | Obs: {nota_operario}"
         else:
             cant_prog = orden.cantidad_unidades if orden else 1
+            kits_prog = orden.kits_programados if (orden and orden.kits_programados is not None) else cant_prog
+            unidades_ejecutadas = int(datos.get("unidades_ejecutadas", cant_prog))
+
+            # Si kits_prog es 0 (ej. RM solo de mensualidad), min(unidades_ejecutadas, 0) da 0 kits entregados
+            kits_entregados = max(0, min(unidades_ejecutadas, kits_prog))
+            papel_gastado = kits_entregados * 2
+            quimico_gastado = kits_entregados * 1
+
+            resumen_insumos = f"Insumos: {kits_entregados} Kit(s) ({papel_gastado} Papel, {quimico_gastado} Químico)"
             if nota_operario:
-                observaciones_txt = f"Aseo Sanitario | {nota_operario}"
+                observaciones_txt = f"Aseo Sanitario | {nota_operario} | {resumen_insumos}"
             else:
-                observaciones_txt = f"Aseo Sanitario | {cant_prog} Unidad(es) atendida(s)"
+                observaciones_txt = f"Aseo Sanitario | {cant_prog} Unidad(es) atendida(s) | {resumen_insumos}"
 
         cliente_db = db.query(models.Cliente).filter(models.Cliente.nombre == cliente).first()
         correo_cli = cliente_db.correo if cliente_db and cliente_db.correo else ""
         correo_com = cliente_db.correo_comercial if cliente_db and cliente_db.correo_comercial else ""
+
+        # Si el cliente tiene nombre_comercial de Siesa pero aún no tiene correo_comercial, lo buscamos en Usuarios
+        if not correo_com and cliente_db and cliente_db.nombre_comercial:
+            usuario_com = db.query(models.Usuario).filter(
+                models.Usuario.nombre_completo.ilike(f"%{cliente_db.nombre_comercial.strip()}%")
+            ).first()
+            if usuario_com and usuario_com.correo:
+                correo_com = usuario_com.correo
+                cliente_db.correo_comercial = correo_com
 
         remision_id = datos.get("id", f"{numero_rm}-{uuid.uuid4().hex[:6]}")
         nueva_remision = models.Remision(
@@ -413,7 +540,10 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
             observaciones=observaciones_txt,
             estado="Cerrada",
             correo_cliente=correo_cli,
-            correo_comercial=correo_com
+            correo_comercial=correo_com,
+            kits_entregados=kits_entregados,
+            papel_gastado=papel_gastado,
+            quimico_gastado=quimico_gastado
         )
         db.add(nueva_remision)
 
@@ -468,11 +598,9 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
             )
             nueva_remision.firmas.append(firma_db)
 
-        # Generamos el PDF que consolida fotos, marcas de agua y firma como backup definitivo
         ruta_pdf_generado = pdf_generator.crear_pdf_remision(nueva_remision, linea_servicio)
         nueva_remision.pdf_url = ruta_pdf_generado
 
-        # Eliminamos las imágenes temporales del disco para optimizar el almacenamiento del servidor
         for ruta_temp in archivos_temporales:
             if ruta_temp and os.path.exists(ruta_temp):
                 try:
@@ -482,6 +610,8 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
 
         db.commit()
 
+        # Los 4 correos oficiales: 1. Cliente (E.mail Siesa), 2. Comercial (Nombre Siesa),
+        # 3. aux.operaciones.cali@bamocol.com, 4. cartera@bamocol.com
         lista_4_correos = [
             correo_cli,
             correo_com,
@@ -509,6 +639,48 @@ def listar_remisiones(db: Session = Depends(get_db)):
     return db.query(models.Remision).order_by(models.Remision.hora_final.desc()).all()
 
 
+@app.get("/api/inventario/kits_por_vehiculo")
+def resumen_kits_por_vehiculo(fecha_desde: str = "", fecha_hasta: str = "", db: Session = Depends(get_db)):
+    """Devuelve el gasto acumulado de Kits (2 Papeles + 1 Químico) agrupado por Placa de Vehículo."""
+    remisiones = db.query(models.Remision).all()
+    ordenes_dict = {o.numero_rm: o for o in db.query(models.Orden).all()}
+    resumen = {}
+
+    for r in remisiones:
+        fecha_str = r.hora_final.strftime('%Y-%m-%d') if r.hora_final else ""
+        if fecha_desde and fecha_str < fecha_desde:
+            continue
+        if fecha_hasta and fecha_str > fecha_hasta:
+            continue
+
+        placa = (r.vehiculo_placa or "SIN PLACA").strip().upper()
+        orden_orig = ordenes_dict.get(r.numero_rm)
+        kits_prog = getattr(orden_orig, "kits_programados", 0) if orden_orig else 0
+        kits_ent = getattr(r, "kits_entregados", 0) or 0
+        papel = getattr(r, "papel_gastado", 0) or (kits_ent * 2)
+        quimico = getattr(r, "quimico_gastado", 0) or kits_ent
+
+        if placa not in resumen:
+            resumen[placa] = {
+                "vehiculo_placa": placa,
+                "remisiones_atendidas": 0,
+                "kits_programados": 0,
+                "kits_entregados": 0,
+                "kits_sobrantes_en_carro": 0,
+                "papel_higienico_unidades": 0,
+                "quimico_unidades": 0
+            }
+
+        resumen[placa]["remisiones_atendidas"] += 1
+        resumen[placa]["kits_programados"] += kits_prog
+        resumen[placa]["kits_entregados"] += kits_ent
+        resumen[placa]["kits_sobrantes_en_carro"] += max(0, kits_prog - kits_ent)
+        resumen[placa]["papel_higienico_unidades"] += papel
+        resumen[placa]["quimico_unidades"] += quimico
+
+    return list(resumen.values())
+
+
 @app.get("/api/remisiones/exportar_excel")
 def exportar_excel_conciliacion(fecha_desde: str = "", fecha_hasta: str = "", db: Session = Depends(get_db)):
     remisiones = db.query(models.Remision).order_by(models.Remision.hora_final.desc()).all()
@@ -527,6 +699,10 @@ def exportar_excel_conciliacion(fecha_desde: str = "", fecha_hasta: str = "", db
         co_str = r.centro_operacion or (orden_orig.centro_operacion if orden_orig else "001")
         linea = orden_orig.linea_servicio if orden_orig else ("Aseo Industrial" if "Industrial" in (r.observaciones or "") else "Aseo Sanitario")
         unidades_prog = orden_orig.cantidad_unidades if orden_orig else 1
+        kits_prog = getattr(orden_orig, "kits_programados", unidades_prog) if orden_orig else 0
+        kits_gastados = getattr(r, "kits_entregados", 0) or 0
+        papel_gastado = getattr(r, "papel_gastado", 0) or (kits_gastados * 2)
+        quimico_gastado = getattr(r, "quimico_gastado", 0) or kits_gastados
 
         filas.append({
             "C.O.": co_str,
@@ -538,7 +714,12 @@ def exportar_excel_conciliacion(fecha_desde: str = "", fecha_hasta: str = "", db
             "Placa Vehículo": r.vehiculo_placa,
             "Conductor(es)": r.conductores or "No registrado",
             "Auxiliar(es) Operativo(s)": r.auxiliares or "No registrado",
-            "Cant. Programada Siesa": unidades_prog,
+            "Baños Programados": unidades_prog,
+            "Kits Programados": kits_prog,
+            "Kits Consumidos Reales": kits_gastados,
+            "Papel Higiénico (Rollos)": papel_gastado,
+            "Químico (Unidades)": quimico_gastado,
+            "Kits Sobrantes en Vehículo": max(0, kits_prog - kits_gastados),
             "Detalle Ejecutado / Novedades": r.observaciones or "",
             "Recibido Por": r.contacto or "",
             "Alerta / Sin Firma": r.alertas or "Con Firma en Sitio",
@@ -650,7 +831,6 @@ def listar_ordenes(db: Session = Depends(get_db)):
 
 @app.get("/api/ordenes/siguiente_rm/{co}")
 def obtener_siguiente_rm_co(co: str, db: Session = Depends(get_db)):
-    """Devuelve el consecutivo sugerido para el Centro de Operación (001, 002, 005, 006)."""
     return calcular_siguiente_rm_por_co(db, co)
 
 
@@ -676,7 +856,11 @@ def crear_orden_manual(orden: schemas.OrdenCreate, db: Session = Depends(get_db)
             detail=f"El {orden.numero_rm} ya existe en el C.O. {co_norm} (Estado: {existe.estado}) y no se puede reutilizar."
         )
 
-    db_orden = models.Orden(**orden.dict())
+    datos_orden = orden.dict()
+    if not datos_orden.get("kits_programados"):
+        datos_orden["kits_programados"] = datos_orden.get("cantidad_unidades", 1)
+
+    db_orden = models.Orden(**datos_orden)
     try:
         db.add(db_orden)
         db.commit()
@@ -703,6 +887,7 @@ def editar_orden_pendiente(orden_id: int, datos: schemas.OrdenCreate, db: Sessio
     orden.conductores = (datos.conductores or "").strip()
     orden.auxiliares = (datos.auxiliares or "").strip()
     orden.cantidad_unidades = datos.cantidad_unidades
+    orden.kits_programados = getattr(datos, "kits_programados", None) or datos.cantidad_unidades
 
     db.commit()
     db.refresh(orden)
@@ -726,34 +911,77 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
         contents = await file.read()
         df = pd.read_excel(io.BytesIO(contents))
 
-        if "Nro documento" not in df.columns:
+        if not any("nro documento" in str(c).strip().lower() for c in df.columns):
             df = pd.read_excel(io.BytesIO(contents), header=1)
 
         df.columns = [str(c).strip() for c in df.columns]
         df = df.fillna("")
 
-        if "Nro documento" not in df.columns:
+        col_nro_doc = next((c for c in df.columns if "nro documento" in c.lower()), None)
+        if not col_nro_doc:
             raise HTTPException(status_code=400, detail="El Excel no contiene la columna 'Nro documento' de Siesa.")
 
         ordenes_creadas = 0
         clientes_nuevos = 0
+        clientes_actualizados = 0
 
-        for rm, group in df.groupby("Nro documento"):
+        usuarios_sistema = db.query(models.Usuario).all()
+
+        for rm, group in df.groupby(col_nro_doc, sort=False):
             rm_str = normalizar_formato_rm(rm)
             if not rm_str:
                 continue
 
             primera_fila = group.iloc[0]
-            co_fila = normalizar_co(primera_fila.get("C.O.", "001"))
+            co_fila = normalizar_co(obtener_columna_flexible(primera_fila, ["C.O.", "C.O", "CO"], "001"))
 
             existe = db.query(models.Orden).filter(models.Orden.numero_rm == rm_str).first()
             if existe:
                 continue
 
-            fecha_limpia = str(primera_fila.get("Fecha", ""))[:10]
-            nombre_cliente = str(primera_fila.get("Razón social cliente despacho", "Sin Cliente")).strip()
-            placa = str(primera_fila.get("PLACA 1", "")).strip().upper()
-            pedido_doc = str(primera_fila.get("Pedido documento", "")).strip()
+            fecha_limpia = obtener_columna_flexible(primera_fila, ["Fecha"], "")[:10]
+            nombre_cliente = obtener_columna_flexible(
+                primera_fila,
+                ["Razón social cliente despacho", "Razón social", "Razon social", "Cliente"],
+                "Sin Cliente"
+            ).strip()
+            placa = obtener_columna_flexible(primera_fila, ["PLACA 1", "Placa", "PLACA"], "").strip().upper()
+            pedido_doc = obtener_columna_flexible(primera_fila, ["Pedido documento", "Pedido"], "").strip()
+
+            # Lectura exacta de las 3 columnas nuevas de rm.xlsx
+            celular_siesa = limpiar_celular(obtener_columna_flexible(
+                primera_fila,
+                ["Celular tercero factura", "Celular tercero", "Celular", "Teléfono"],
+                ""
+            ))
+            email_raw_siesa = obtener_columna_flexible(
+                primera_fila,
+                ["E-mail", "E.mail", "Email", "Correo"],
+                ""
+            )
+            lista_emails_siesa = extraer_correos_validos(email_raw_siesa)
+            email_siesa_limpio = "; ".join(lista_emails_siesa)
+
+            comercial_siesa = obtener_columna_flexible(
+                primera_fila,
+                ["Nombre vendedor", "Nombre", "Vendedor", "Comercial"],
+                ""
+            ).strip()
+
+            # Cruzar el Nombre vendedor con los usuarios registrados para obtener su correo comercial
+            correo_comercial_detectado = ""
+            if comercial_siesa and "BAMOCOL" not in comercial_siesa.upper():
+                for u in usuarios_sistema:
+                    if comercial_siesa.lower() in u.nombre_completo.lower() or u.nombre_completo.lower() in comercial_siesa.lower():
+                        correo_comercial_detectado = u.correo
+                        break
+                if not correo_comercial_detectado:
+                    otro_cli = db.query(models.Cliente).filter(
+                        models.Cliente.nombre_comercial.ilike(comercial_siesa),
+                        models.Cliente.correo_comercial != ""
+                    ).first()
+                    if otro_cli:
+                        correo_comercial_detectado = otro_cli.correo_comercial
 
             direccion_cliente = ""
             if nombre_cliente:
@@ -762,38 +990,83 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
                     nuevo_cli = models.Cliente(
                         nombre=nombre_cliente,
                         nit=f"PEND-{uuid.uuid4().hex[:6].upper()}",
-                        correo="pendiente@cliente.com",
-                        telefono="No registrado",
+                        correo=email_siesa_limpio if email_siesa_limpio else "pendiente@cliente.com",
+                        telefono=celular_siesa if celular_siesa else "No registrado",
                         direccion="",
-                        nombre_comercial="Sin asignar",
-                        correo_comercial=""
+                        nombre_comercial=comercial_siesa if comercial_siesa else "Sin asignar",
+                        correo_comercial=correo_comercial_detectado
                     )
                     db.add(nuevo_cli)
                     db.flush()
                     clientes_nuevos += 1
                 else:
                     direccion_cliente = cliente_db.direccion or ""
+                    hubo_cambio = False
 
-            descripciones = " ".join(group["Desc. item"].astype(str)).upper()
-            es_industrial = "INDUSTRIAL" in descripciones or "U.M." in group.columns
+                    if celular_siesa and (not cliente_db.telefono or cliente_db.telefono in ["No registrado", "Sin teléfono", ""]):
+                        cliente_db.telefono = celular_siesa
+                        hubo_cambio = True
+
+                    # Si el Excel trae correos nuevos (ej. otra obra del mismo cliente), los agrega sin borrar los anteriores
+                    if lista_emails_siesa:
+                        correos_actuales = extraer_correos_validos(cliente_db.correo or "")
+                        nuevos_agregados = False
+                        for c_nuevo in lista_emails_siesa:
+                            if c_nuevo not in correos_actuales:
+                                correos_actuales.append(c_nuevo)
+                                nuevos_agregados = True
+                        if nuevos_agregados:
+                            cliente_db.correo = "; ".join(correos_actuales)
+                            hubo_cambio = True
+
+                    if comercial_siesa and (not cliente_db.nombre_comercial or cliente_db.nombre_comercial in ["Sin asignar", ""]):
+                        cliente_db.nombre_comercial = comercial_siesa
+                        hubo_cambio = True
+
+                    if correo_comercial_detectado and not cliente_db.correo_comercial:
+                        cliente_db.correo_comercial = correo_comercial_detectado
+                        hubo_cambio = True
+
+                    if hubo_cambio:
+                        clientes_actualizados += 1
+
+            # Clasificación exacta según 'Desc. item' y 'Cantidad' de rm.xlsx
+            col_desc = next((c for c in group.columns if "desc" in c.lower()), None)
+            descripciones_todas = " ".join(group[col_desc].astype(str)).upper() if col_desc else ""
+            es_industrial = "INDUSTRIAL" in descripciones_todas
             linea_servicio = "Aseo Industrial" if es_industrial else "Aseo Sanitario"
 
-            sitio_resumen = ""
-            cantidad_unidades = 1
-            try:
-                if es_industrial and "U.M." in group.columns:
-                    detalles_ind = []
-                    for _, fila in group.iterrows():
-                        um = str(fila.get("U.M.", "")).strip()
-                        cant = fila.get("Cantidad", 1)
-                        desc = str(fila.get("Desc. item", "")).strip()
-                        detalles_ind.append(f"{cant} {um} ({desc})")
-                    sitio_resumen = " | ".join(detalles_ind)
-                    cantidad_unidades = int(pd.to_numeric(group["Cantidad"], errors="coerce").fillna(1).sum())
+            banos_mensualidad = 0
+            kits_insumos = 0
+            tiene_fila_kit = False
+            detalles_industrial = []
+
+            for _, fila in group.iterrows():
+                desc_item = obtener_columna_flexible(fila, ["Desc. item", "Desc. Item", "Descripcion"], "").upper()
+                cant_fila = extraer_entero_seguro(fila, ["Cantidad"], 1)
+                um_fila = obtener_columna_flexible(fila, ["U.M.", "U.M", "UM"], "UND").strip()
+
+                if "KIT" in desc_item or "INSUMO" in desc_item:
+                    tiene_fila_kit = True
+                    kits_insumos += cant_fila
+                elif "MENSUALIDAD" in desc_item or "USP" in desc_item:
+                    banos_mensualidad += cant_fila
+                elif es_industrial:
+                    detalles_industrial.append(f"{cant_fila} {um_fila} ({desc_item})")
+                    banos_mensualidad += cant_fila
+
+            # Si la RM tiene MENSUALIDAD y KIT (51 casos) o solo KIT (25 casos) o solo MENSUALIDAD (1 caso):
+            if es_industrial:
+                cantidad_unidades = max(1, banos_mensualidad)
+                kits_programados = 0
+                sitio_resumen = " | ".join(detalles_industrial) if detalles_industrial else "Servicio Aseo Industrial"
+            else:
+                cantidad_unidades = banos_mensualidad if banos_mensualidad > 0 else (kits_insumos if kits_insumos > 0 else 1)
+                kits_programados = kits_insumos if tiene_fila_kit else 0
+                if kits_programados > 0:
+                    sitio_resumen = f"Insumos: {kits_programados} Kit(s) ({kits_programados * 2} Papel + {kits_programados} Químico)"
                 else:
-                    cantidad_unidades = int(pd.to_numeric(group["Cantidad"], errors="coerce").fillna(1).max())
-            except Exception:
-                cantidad_unidades = 1
+                    sitio_resumen = "Solo Aseo / Mensualidad (Sin Kit de insumos en RM)"
 
             nueva_orden = models.Orden(
                 centro_operacion=co_fila,
@@ -808,13 +1081,16 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
                 conductores="",
                 auxiliares="",
                 cantidad_unidades=cantidad_unidades,
+                kits_programados=kits_programados,
                 estado="Programada"
             )
             db.add(nueva_orden)
             ordenes_creadas += 1
 
         db.commit()
-        return {"mensaje": f"Se importaron {ordenes_creadas} rutas de Siesa ({clientes_nuevos} clientes nuevos auto-registrados). El consecutivo de cada C.O. fue actualizado."}
+        return {
+            "mensaje": f"Se importaron {ordenes_creadas} remisiones de Siesa ({clientes_nuevos} clientes nuevos y {clientes_actualizados} actualizados con celular, correo y comercial)."
+        }
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=400, detail=f"Error leyendo el Excel: {str(e)}")
@@ -832,15 +1108,17 @@ def descargar_ruta_conductor(placa: str, db: Session = Depends(get_db)):
         cliente = db.query(models.Cliente).filter(models.Cliente.nombre == r.cliente_nombre).first()
         telefono = cliente.telefono if cliente and cliente.telefono else "No registrado"
         direccion = r.direccion if r.direccion else (cliente.direccion if cliente and cliente.direccion else "Sin dirección")
+        kits_prog = r.kits_programados if r.kits_programados is not None else r.cantidad_unidades
 
         resultados.append({
             "centro_operacion": r.centro_operacion or "001",
             "numero_rm": r.numero_rm,
             "cliente_nombre": r.cliente_nombre,
-            "sitio": r.sitio or "",
+            "sitio": r.sitio or f"Entregar {kits_prog} Kit(s) ({kits_prog * 2} Papel + {kits_prog} Químico)",
             "direccion": direccion,
             "estado": r.estado,
             "cantidad_unidades": r.cantidad_unidades,
+            "kits_programados": kits_prog,
             "telefono": telefono,
             "conductores": r.conductores or "",
             "auxiliares": r.auxiliares or "",

@@ -51,9 +51,22 @@ function App() {
     setModal({ abierto: false, tipo: 'exito', titulo: '', mensaje: '', onConfirmar: null })
   }
 
-  // Estados para Órdenes, Consecutivo Híbrido por C.O. y Remisiones
+  // Función de Auto-Scroll suave hacia el cuadro de edición o creación
+  const desplazarAFormulario = (idContenedor) => {
+    setTimeout(() => {
+      const elemento = document.getElementById(idContenedor)
+      if (elemento) {
+        elemento.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      } else {
+        window.scrollTo({ top: 0, behavior: 'smooth' })
+      }
+    }, 80)
+  }
+
+  // Estados para Órdenes, Consecutivo Híbrido por C.O., Remisiones e Inventario de Kits
   const [ordenes, setOrdenes] = useState([])
   const [remisiones, setRemisiones] = useState([])
+  const [resumenKits, setResumenKits] = useState([])
   const [cargandoOrdenes, setCargandoOrdenes] = useState(false)
   const [importandoExcel, setImportandoExcel] = useState(false)
   const [busquedaRM, setBusquedaRM] = useState('')
@@ -80,7 +93,8 @@ function App() {
     vehiculo_placa: '',
     conductores: '',
     auxiliares: '',
-    cantidad_unidades: 1
+    cantidad_unidades: 1,
+    kits_programados: 1
   })
 
   // Estados para Clientes
@@ -119,6 +133,22 @@ function App() {
     if (!usuarioActivo || ordenEditandoId) return
     consultarSiguienteRmPorCO(nuevaOrden.centro_operacion)
   }, [nuevaOrden.centro_operacion, ordenEditandoId, usuarioActivo])
+
+  // Actualizar resumen de kits por vehículo cuando cambian los filtros de fecha
+  useEffect(() => {
+    if (!usuarioActivo || vistaActual !== 'ordenes') return
+    cargarResumenKits()
+  }, [fechaDesde, fechaHasta, remisiones.length])
+
+  const cargarResumenKits = () => {
+    const params = new URLSearchParams()
+    if (fechaDesde) params.append('fecha_desde', fechaDesde)
+    if (fechaHasta) params.append('fecha_hasta', fechaHasta)
+    fetch(`${API_BASE}/api/inventario/kits_por_vehiculo?${params.toString()}`)
+      .then(r => r.ok ? r.json() : [])
+      .then(data => setResumenKits(Array.isArray(data) ? data : []))
+      .catch(() => {})
+  }
 
   const consultarSiguienteRmPorCO = (coCodigo) => {
     fetch(`${API_BASE}/api/ordenes/siguiente_rm/${coCodigo}`)
@@ -183,16 +213,18 @@ function App() {
   const cargarTableroPrincipal = async () => {
     setCargandoOrdenes(true)
     try {
-      const [resRem, resOrd, resCli, resVeh] = await Promise.all([
+      const [resRem, resOrd, resCli, resVeh, resKits] = await Promise.all([
         fetch(`${API_BASE}/api/remisiones`).then(r => r.ok ? r.json() : []),
         fetch(`${API_BASE}/api/ordenes`).then(r => r.ok ? r.json() : []),
         fetch(`${API_BASE}/api/clientes`).then(r => r.ok ? r.json() : []),
-        fetch(`${API_BASE}/api/vehiculos`).then(r => r.ok ? r.json() : [])
+        fetch(`${API_BASE}/api/vehiculos`).then(r => r.ok ? r.json() : []),
+        fetch(`${API_BASE}/api/inventario/kits_por_vehiculo`).then(r => r.ok ? r.json() : [])
       ])
       setRemisiones(Array.isArray(resRem) ? resRem : [])
       setOrdenes(Array.isArray(resOrd) ? resOrd : [])
       setClientes(Array.isArray(resCli) ? resCli : [])
       setVehiculos(Array.isArray(resVeh) ? resVeh : [])
+      setResumenKits(Array.isArray(resKits) ? resKits : [])
       if (!ordenEditandoId) {
         consultarSiguienteRmPorCO(nuevaOrden.centro_operacion)
       }
@@ -246,10 +278,15 @@ function App() {
     const url = ordenEditandoId ? `${API_BASE}/api/ordenes/${ordenEditandoId}` : `${API_BASE}/api/ordenes`
     const metodo = ordenEditandoId ? 'PUT' : 'POST'
 
+    const payloadOrden = {
+      ...nuevaOrden,
+      kits_programados: nuevaOrden.linea_servicio === 'Aseo Industrial' ? 0 : nuevaOrden.kits_programados
+    }
+
     fetch(url, {
       method: metodo,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(nuevaOrden)
+      body: JSON.stringify(payloadOrden)
     })
       .then(async res => {
         const data = await res.json()
@@ -260,7 +297,7 @@ function App() {
         mostrarNotificacion(
           ordenEditandoId ? "Orden Actualizada" : "Ruta Programada",
           ordenEditandoId
-            ? `Los cambios en la remisión ${ordenProcesada.numero_rm} (C.O. ${ordenProcesada.centro_operacion}) fueron guardados.`
+            ? `Los cambios en la remisión ${ordenProcesada.numero_rm} (C.O. ${ordenProcesada.centro_operacion}) fueron guardados y asignados a la placa ${ordenProcesada.vehiculo_placa || 'Sin placa'}.`
             : `La ruta ${ordenProcesada.numero_rm} (C.O. ${ordenProcesada.centro_operacion}) fue asignada al vehículo ${ordenProcesada.vehiculo_placa}.`,
           "exito"
         )
@@ -277,7 +314,6 @@ function App() {
       return
     }
 
-    // Validación Híbrida: Si el usuario desbloqueó el RM y saltó números respecto al consecutivo del C.O., pedir confirmación
     if (!ordenEditandoId && rmManualDesbloqueado && nuevaOrden.numero_rm !== infoConsecutivoCO.siguiente_rm) {
       pedirConfirmacion(
         `¿Confirmar cambio de consecutivo en C.O. ${nuevaOrden.centro_operacion}?`,
@@ -293,6 +329,8 @@ function App() {
   const iniciarEdicionOrden = (ord) => {
     setOrdenEditandoId(ord.id)
     setRmManualDesbloqueado(false)
+    const cantBanos = ord.cantidad_unidades || 1
+    const cantKits = ord.kits_programados !== undefined && ord.kits_programados !== null ? ord.kits_programados : cantBanos
     setNuevaOrden({
       centro_operacion: ord.centro_operacion || '001',
       numero_rm: ord.numero_rm || '',
@@ -304,8 +342,11 @@ function App() {
       vehiculo_placa: ord.vehiculo_placa || '',
       conductores: ord.conductores || '',
       auxiliares: ord.auxiliares || '',
-      cantidad_unidades: ord.cantidad_unidades || 1
+      cantidad_unidades: cantBanos,
+      kits_programados: cantKits
     })
+    // Sube automáticamente al cuadro de edición de la orden
+    desplazarAFormulario('form-orden')
   }
 
   const cancelarEdicionOrden = () => {
@@ -323,7 +364,8 @@ function App() {
       vehiculo_placa: '',
       conductores: '',
       auxiliares: '',
-      cantidad_unidades: 1
+      cantidad_unidades: 1,
+      kits_programados: 1
     })
     consultarSiguienteRmPorCO(coActual)
   }
@@ -404,6 +446,8 @@ function App() {
       nombre_comercial: cli.nombre_comercial || '',
       correo_comercial: cli.correo_comercial || ''
     })
+    // Sube automáticamente al formulario de edición del cliente
+    desplazarAFormulario('form-cliente')
   }
 
   const cancelarEdicionCliente = () => {
@@ -620,7 +664,8 @@ function App() {
 
   const clientesFiltrados = clientes.filter(cli =>
     cli.nombre.toLowerCase().includes(busquedaCliente.toLowerCase()) ||
-    (cli.nit || '').toLowerCase().includes(busquedaCliente.toLowerCase())
+    (cli.nit || '').toLowerCase().includes(busquedaCliente.toLowerCase()) ||
+    (cli.nombre_comercial || '').toLowerCase().includes(busquedaCliente.toLowerCase())
   )
 
   const opcionesClientes = clientes.map(c => ({
@@ -730,14 +775,22 @@ function App() {
                       <input type="file" accept=".xlsx, .xls" style={{ display: 'none' }} onChange={manejarImportacionExcel} disabled={importandoExcel} />
                     </label>
                     <span className="muted small" style={{ textAlign: 'center' }}>
-                      Lee automáticamente el <b>C.O. (001, 002, 005, 006)</b>, auto-registra clientes y detecta MT3, HRS, UND o Baños.
+                      Lee automáticamente el <b>C.O.</b>, Celular, E-mail, Comercial (Nombre vendedor), Baños y <b>Kits de Insumo (2 Papel + 1 Químico)</b>.
                     </span>
                   </div>
                   
                   {/* FORMULARIO MANUAL CON CONSECUTIVO HÍBRIDO POR C.O. Y CUADRILLA */}
-                  <div className="card" style={{ overflow: 'visible' }}>
+                  <div
+                    id="form-orden"
+                    className="card"
+                    style={{
+                      overflow: 'visible',
+                      border: ordenEditandoId ? '2px solid #58A618' : undefined,
+                      boxShadow: ordenEditandoId ? '0 0 16px rgba(88, 166, 24, 0.25)' : undefined
+                    }}
+                  >
                     <div className="row">
-                      <div className="lbl">
+                      <div className="lbl" style={{ color: ordenEditandoId ? '#A3E635' : undefined }}>
                         {ordenEditandoId ? `✏️ Editando ${nuevaOrden.numero_rm}` : 'Programar Ruta Manual (Híbrido Siesa)'}
                       </div>
                       {!ordenEditandoId && (
@@ -838,7 +891,7 @@ function App() {
                         />
                         <input 
                           type="text" 
-                          placeholder="Placa (LFL553)" 
+                          placeholder="Placa (Ej: LFL553)" 
                           required
                           list="lista-placas"
                           value={nuevaOrden.vehiculo_placa} 
@@ -850,38 +903,122 @@ function App() {
                         </datalist>
                       </div>
 
-                      {/* Fila 5: Conductor(es) y Auxiliar(es) Operativo(s) (Opcionales en programación, confirmados en App) */}
+                      {/* Fila 5: Conductor(es) y Auxiliar(es) Operativo(s) */}
                       <div style={{ display: 'flex', gap: '8px' }}>
                         <input
                           type="text"
-                          placeholder="Conductor(es) (Ej: Juan Pérez, Mario Ruiz)"
+                          placeholder="Conductor(es) (Ej: Juan Pérez)"
                           value={nuevaOrden.conductores}
                           onChange={e => setNuevaOrden({ ...nuevaOrden, conductores: e.target.value })}
                           style={{ flex: 1 }}
                         />
                         <input
                           type="text"
-                          placeholder="Auxiliar(es) (Ej: Carlos Soto, Luis Mina)"
+                          placeholder="Auxiliar(es) (Ej: Carlos Soto)"
                           value={nuevaOrden.auxiliares}
                           onChange={e => setNuevaOrden({ ...nuevaOrden, auxiliares: e.target.value })}
                           style={{ flex: 1 }}
                         />
                       </div>
 
-                      {/* Fila 6: Fecha y Cantidad */}
-                      <div style={{ display: 'flex', gap: '8px' }}>
-                        <input type="date" required value={nuevaOrden.fecha} onChange={e => setNuevaOrden({...nuevaOrden, fecha: e.target.value})} style={{ flex: 2 }} />
-                        <input type="number" min="1" placeholder="Cant." required value={nuevaOrden.cantidad_unidades} onChange={e => setNuevaOrden({...nuevaOrden, cantidad_unidades: parseInt(e.target.value) || 1})} style={{ flex: 1 }} />
+                      {/* Fila 6: Fecha, Cantidad de Baños y Kits de Insumo */}
+                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                        <input
+                          type="date"
+                          required
+                          value={nuevaOrden.fecha}
+                          onChange={e => setNuevaOrden({ ...nuevaOrden, fecha: e.target.value })}
+                          style={{ flex: 1.5 }}
+                        />
+                        <input
+                          type="number"
+                          min="1"
+                          placeholder="Baños"
+                          title="Cantidad de Baños / Unidades"
+                          required
+                          value={nuevaOrden.cantidad_unidades}
+                          onChange={e => {
+                            const cant = parseInt(e.target.value) || 1
+                            setNuevaOrden({
+                              ...nuevaOrden,
+                              cantidad_unidades: cant,
+                              kits_programados: nuevaOrden.linea_servicio === 'Aseo Sanitario' ? cant : 0
+                            })
+                          }}
+                          style={{ flex: 1 }}
+                        />
+                        {nuevaOrden.linea_servicio === 'Aseo Sanitario' && (
+                          <input
+                            type="number"
+                            min="0"
+                            placeholder="Kits"
+                            title="Kits de Insumo (1 Kit = 2 Papeles + 1 Químico)"
+                            value={nuevaOrden.kits_programados}
+                            onChange={e => setNuevaOrden({ ...nuevaOrden, kits_programados: Math.max(0, parseInt(e.target.value) || 0) })}
+                            style={{ flex: 1 }}
+                          />
+                        )}
                       </div>
+
+                      {nuevaOrden.linea_servicio === 'Aseo Sanitario' && (
+                        <div className="muted small" style={{ fontSize: '11.5px' }}>
+                          🧻 <b>Insumos asignados a esta RM:</b> {nuevaOrden.kits_programados} Kit(s) = <b>{nuevaOrden.kits_programados * 2} Rollos Papel Higiénico</b> + <b>{nuevaOrden.kits_programados} Químico(s)</b>
+                        </div>
+                      )}
+
                       <div style={{ display: 'flex', gap: '8px' }}>
                         {ordenEditandoId && (
                           <button className="btn sec sm" type="button" onClick={cancelarEdicionOrden} style={{ flex: 1 }}>Cancelar</button>
                         )}
                         <button className="btn sm" type="submit" style={{ flex: 2 }}>
-                          {ordenEditandoId ? 'Guardar Cambios en Orden' : 'Programar Ruta'}
+                          {ordenEditandoId ? '💾 Guardar Cambios en Orden' : 'Programar Ruta'}
                         </button>
                       </div>
                     </form>
+                  </div>
+                </div>
+              )}
+
+              {/* RESUMEN DE GASTO DE KITS E INSUMOS POR VEHÍCULO */}
+              {resumenKits.length > 0 && (
+                <div className="card">
+                  <div className="row">
+                    <div className="lbl">🧻 Control de Kits e Insumos por Vehículo (1 Kit = 2 Papeles + 1 Químico)</div>
+                    <span className="chip good">{resumenKits.length} Vehículo(s) en Operación</span>
+                  </div>
+                  <div style={{ overflowX: 'auto' }}>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Placa Vehículo</th>
+                          <th>RMs Cerradas</th>
+                          <th>Kits Despachados (Siesa)</th>
+                          <th>Kits Entregados (Real)</th>
+                          <th>Papel Higiénico Gastado</th>
+                          <th>Químico Gastado</th>
+                          <th>Kits Sobrantes en Camión</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {resumenKits.map(item => (
+                          <tr key={item.vehiculo_placa}>
+                            <td className="mono" style={{ fontWeight: '700' }}>🚛 {item.vehiculo_placa}</td>
+                            <td className="mono">{item.remisiones_atendidas}</td>
+                            <td className="mono">{item.kits_programados} Kit(s)</td>
+                            <td className="mono"><b>{item.kits_entregados} Kit(s)</b></td>
+                            <td className="mono">{item.papel_higienico_unidades} Rollos</td>
+                            <td className="mono">{item.quimico_unidades} Unid.</td>
+                            <td>
+                              {item.kits_sobrantes_en_carro > 0 ? (
+                                <span className="chip warn">⚠️ Sobran {item.kits_sobrantes_en_carro} Kit(s)</span>
+                              ) : (
+                                <span className="chip good">Al día (0 sobrantes)</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 </div>
               )}
@@ -895,44 +1032,57 @@ function App() {
                 {cargandoOrdenes ? <div className="muted small">Cargando...</div> : (
                   <div style={{ overflowX: 'auto' }}>
                     <table>
-                      <thead><tr><th>C.O. / N° RM</th><th>Fecha</th><th>Cliente / Detalle</th><th>Vehículo / Cuadrilla</th><th>Acciones</th></tr></thead>
+                      <thead><tr><th>C.O. / N° RM</th><th>Fecha</th><th>Cliente / Detalle</th><th>Vehículo / Insumos</th><th>Acciones</th></tr></thead>
                       <tbody>
                         {ordenesPendientes.length === 0 ? <tr><td colSpan="5" className="muted small" style={{textAlign:'center'}}>No hay resultados.</td></tr> : (
-                          ordenesPendientes.map(ord => (
-                            <tr key={ord.id}>
-                              <td style={{fontWeight: '600'}} className="mono">
-                                <span className="chip" style={{ fontSize: '11px', padding: '2px 7px', marginBottom: '3px' }}>C.O. {ord.centro_operacion || '001'}</span><br/>
-                                {ord.numero_rm}<br/>
-                                <span className="muted small">{ord.pedido_documento || 'Manual'}</span>
-                              </td>
-                              <td>{ord.fecha}</td>
-                              <td>
-                                <b>{ord.cliente_nombre}</b>
-                                {ord.direccion && <div className="muted small">📍 {ord.direccion}</div>}
-                                {ord.sitio && <div className="muted small">{ord.sitio}</div>}
-                              </td>
-                              <td className="mono">
-                                <b>{ord.vehiculo_placa}</b> · <span className="muted small">{ord.linea_servicio === 'Aseo Industrial' ? '🏭 Industrial' : `🚽 ${ord.cantidad_unidades} Baño(s)`}</span>
-                                {(ord.conductores || ord.auxiliares) && (
-                                  <div className="muted small" style={{ fontFamily: 'var(--sans)', marginTop: '2px' }}>
-                                    👷 {ord.conductores || 'S/C'} {ord.auxiliares ? `/ Aux: ${ord.auxiliares}` : ''}
-                                  </div>
-                                )}
-                              </td>
-                              <td>
-                                {ord.estado === 'Anulada' ? (
-                                  <span className="chip warn">Anulada (RM Quemado)</span>
-                                ) : puedeEditarOperacion ? (
-                                  <div style={{ display: 'flex', gap: '6px' }}>
-                                    <button onClick={() => iniciarEdicionOrden(ord)} className="btn sec sm" style={{ padding: '0 10px', minHeight: '32px' }}>✏️ Editar</button>
-                                    <button onClick={() => anularOrden(ord.id, ord.numero_rm)} className="btn sm" style={{ background: '#C2410C', padding: '0 10px', minHeight: '32px' }}>Anular</button>
-                                  </div>
-                                ) : (
-                                  <span className="chip">Programada</span>
-                                )}
-                              </td>
-                            </tr>
-                          ))
+                          ordenesPendientes.map(ord => {
+                            const kitsOrd = ord.kits_programados !== undefined && ord.kits_programados !== null ? ord.kits_programados : ord.cantidad_unidades
+                            return (
+                              <tr key={ord.id}>
+                                <td style={{fontWeight: '600'}} className="mono">
+                                  <span className="chip" style={{ fontSize: '11px', padding: '2px 7px', marginBottom: '3px' }}>C.O. {ord.centro_operacion || '001'}</span><br/>
+                                  {ord.numero_rm}<br/>
+                                  <span className="muted small">{ord.pedido_documento || 'Manual'}</span>
+                                </td>
+                                <td>{ord.fecha}</td>
+                                <td>
+                                  <b>{ord.cliente_nombre}</b>
+                                  {ord.direccion && <div className="muted small">📍 {ord.direccion}</div>}
+                                  {ord.sitio && <div className="muted small">{ord.sitio}</div>}
+                                </td>
+                                <td className="mono">
+                                  {ord.vehiculo_placa ? (
+                                    <b>{ord.vehiculo_placa}</b>
+                                  ) : (
+                                    <span className="chip warn" style={{ fontSize: '11px', padding: '2px 7px' }}>⚠️ Asignar Placa</span>
+                                  )}
+                                  {' · '}
+                                  <span className="muted small">
+                                    {ord.linea_servicio === 'Aseo Industrial'
+                                      ? '🏭 Industrial'
+                                      : `🚽 ${ord.cantidad_unidades} Baño(s) · 🧻 ${kitsOrd} Kit(s)`}
+                                  </span>
+                                  {(ord.conductores || ord.auxiliares) && (
+                                    <div className="muted small" style={{ fontFamily: 'var(--sans)', marginTop: '2px' }}>
+                                      👷 {ord.conductores || 'S/C'} {ord.auxiliares ? `/ Aux: ${ord.auxiliares}` : ''}
+                                    </div>
+                                  )}
+                                </td>
+                                <td>
+                                  {ord.estado === 'Anulada' ? (
+                                    <span className="chip warn">Anulada (RM Quemado)</span>
+                                  ) : puedeEditarOperacion ? (
+                                    <div style={{ display: 'flex', gap: '6px' }}>
+                                      <button onClick={() => iniciarEdicionOrden(ord)} className="btn sec sm" style={{ padding: '0 10px', minHeight: '32px' }}>✏️ Editar</button>
+                                      <button onClick={() => anularOrden(ord.id, ord.numero_rm)} className="btn sm" style={{ background: '#C2410C', padding: '0 10px', minHeight: '32px' }}>Anular</button>
+                                    </div>
+                                  ) : (
+                                    <span className="chip">Programada</span>
+                                  )}
+                                </td>
+                              </tr>
+                            )
+                          })
                         )}
                       </tbody>
                     </table>
@@ -1013,8 +1163,15 @@ function App() {
           {vistaActual === 'clientes' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               {puedeEditarOperacion && (
-                <div className="card">
-                  <div className="lbl">
+                <div
+                  id="form-cliente"
+                  className="card"
+                  style={{
+                    border: clienteEditandoId ? '2px solid #58A618' : undefined,
+                    boxShadow: clienteEditandoId ? '0 0 16px rgba(88, 166, 24, 0.25)' : undefined
+                  }}
+                >
+                  <div className="lbl" style={{ color: clienteEditandoId ? '#A3E635' : undefined }}>
                     {clienteEditandoId ? '✏️ Editando Cliente (Cruce exacto con Siesa)' : 'Registrar Nuevo Cliente'}
                   </div>
                   <form onSubmit={manejarEnvioCliente} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
@@ -1023,14 +1180,14 @@ function App() {
                       <label className="field">NIT <input required value={nuevoCliente.nit} onChange={e => setNuevoCliente({...nuevoCliente, nit: e.target.value})} placeholder="Ej. 900.123.456-7" /></label>
                     </div>
                     <div className="grid2">
-                      <label className="field">Correo del Cliente (Envío de PDF) <input required type="email" value={nuevoCliente.correo} onChange={e => setNuevoCliente({...nuevoCliente, correo: e.target.value})} placeholder="recepcion@cliente.com" /></label>
-                      <label className="field">Teléfono Contacto (Visible en App) <input value={nuevoCliente.telefono} onChange={e => setNuevoCliente({...nuevoCliente, telefono: e.target.value})} placeholder="Ej. 315 000 0000" /></label>
+                      <label className="field">Correo(s) del Cliente (Permite varios separados por ;) <input required type="text" value={nuevoCliente.correo} onChange={e => setNuevoCliente({...nuevoCliente, correo: e.target.value})} placeholder="recepcion@cliente.com; facturacion@cliente.com" /></label>
+                      <label className="field">Teléfono / Celular Tercero (Visible en App) <input value={nuevoCliente.telefono} onChange={e => setNuevoCliente({...nuevoCliente, telefono: e.target.value})} placeholder="Ej. 315 000 0000" /></label>
                     </div>
                     <label className="field">Dirección / Ubicación <input value={nuevoCliente.direccion} onChange={e => setNuevoCliente({...nuevoCliente, direccion: e.target.value})} placeholder="Dirección de despacho" /></label>
                     
                     <div className="banner info"><b>Asignación Comercial (Segundo destinatario del PDF)</b></div>
                     <div className="grid2">
-                      <label className="field">Nombre Comercial <input value={nuevoCliente.nombre_comercial} onChange={e => setNuevoCliente({...nuevoCliente, nombre_comercial: e.target.value})} placeholder="Ej. Karol" /></label>
+                      <label className="field">Nombre Comercial (Nombre vendedor Siesa) <input value={nuevoCliente.nombre_comercial} onChange={e => setNuevoCliente({...nuevoCliente, nombre_comercial: e.target.value})} placeholder="Ej. ACOSTA ARIAS MONICA IVONNE" /></label>
                       <label className="field">Correo Comercial <input type="email" value={nuevoCliente.correo_comercial} onChange={e => setNuevoCliente({...nuevoCliente, correo_comercial: e.target.value})} placeholder="comercial@bamocol.com" /></label>
                     </div>
 
@@ -1051,7 +1208,7 @@ function App() {
                   <div className="lbl">Directorio Activo ({clientesFiltrados.length})</div>
                   <input 
                     type="text" 
-                    placeholder="🔍 Buscar cliente..." 
+                    placeholder="🔍 Buscar cliente o comercial..." 
                     value={busquedaCliente} 
                     onChange={e => setBusquedaCliente(e.target.value)} 
                     style={{ width: '260px' }}
@@ -1059,22 +1216,62 @@ function App() {
                 </div>
                 {cargandoClientes ? <div className="muted small">Cargando...</div> : (
                   <div style={{ overflowX: 'auto' }}>
-                    <table>
-                      <thead><tr><th>Razón Social</th><th>Teléfono / Dirección</th><th>Correo Cliente</th><th>Comercial Asignado</th><th>Acción</th></tr></thead>
+                  <table style={{ width: '100%', tableLayout: 'fixed' }}>
+                      <thead>
+                        <tr>
+                          <th style={{ width: '25%' }}>Razón Social</th>
+                          <th style={{ width: '16%' }}>Teléfono / Dirección</th>
+                          <th style={{ width: '40%' }}>Correo Cliente</th>
+                          <th style={{ width: '35%' }}>Comercial Asignado</th>
+                          <th style={{ width: '110px', textAlign: 'right' }}>Acción</th>
+                        </tr>
+                      </thead>
                       <tbody>
-                        {clientesFiltrados.length === 0 ? <tr><td colSpan="5" className="muted small" style={{textAlign:'center'}}>No hay clientes registrados.</td></tr> : (
+                        {clientesFiltrados.length === 0 ? (
+                          <tr>
+                            <td colSpan="5" className="muted small" style={{ textAlign: 'center' }}>
+                              No hay clientes registrados.
+                            </td>
+                          </tr>
+                        ) : (
                           clientesFiltrados.map(cli => (
                             <tr key={cli.id}>
-                              <td style={{fontWeight: '500'}}>{cli.nombre}<br/><span className="mono muted small">{cli.nit}</span></td>
-                              <td>{cli.telefono || 'No registrado'}<br/><span className="muted small">{cli.direccion || 'Sin dirección'}</span></td>
-                              <td>{cli.correo}</td>
-                              <td>
-                                <span className="chip">{cli.nombre_comercial || 'Sin asignar'}</span>
-                                {cli.correo_comercial && <div className="muted small">{cli.correo_comercial}</div>}
+                              <td style={{ fontWeight: '500', whiteSpace: 'normal', wordBreak: 'break-word' }}>
+                                {cli.nombre}<br/>
+                                <span className="mono muted small">{cli.nit}</span>
                               </td>
-                              <td>
+                              <td style={{ whiteSpace: 'normal', wordBreak: 'break-word' }}>
+                                {cli.telefono || 'No registrado'}<br/>
+                                <span className="muted small">{cli.direccion || 'Sin dirección'}</span>
+                              </td>
+                              <td style={{ whiteSpace: 'normal', wordBreak: 'break-all', fontSize: '13px' }}>
+                                {cli.correo}
+                              </td>
+                              <td style={{ whiteSpace: 'normal' }}>
+                                <span
+                                  className="chip"
+                                  style={{
+                                    whiteSpace: 'normal',
+                                    display: 'inline-block',
+                                    lineHeight: '1.25',
+                                    textAlign: 'left'
+                                  }}
+                                >
+                                  {cli.nombre_comercial || 'Sin asignar'}
+                                </span>
+                                {cli.correo_comercial && (
+                                  <div className="muted small" style={{ marginTop: '4px', wordBreak: 'break-all' }}>
+                                    📧 {cli.correo_comercial}
+                                  </div>
+                                )}
+                              </td>
+                              <td style={{ textAlign: 'right' }}>
                                 {puedeEditarOperacion && (
-                                  <button className="btn sec sm" style={{ minHeight: '32px', padding: '0 10px' }} onClick={() => iniciarEdicionCliente(cli)}>
+                                  <button
+                                    className="btn sec sm"
+                                    style={{ minHeight: '32px', padding: '0 10px' }}
+                                    onClick={() => iniciarEdicionCliente(cli)}
+                                  >
                                     ✏️ Editar
                                   </button>
                                 )}
@@ -1153,10 +1350,10 @@ function App() {
                 <form onSubmit={manejarCrearUsuario} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                   <div className="grid2">
                     <label className="field">Nombre de Usuario (Login) <input required value={nuevoUsuario.username} onChange={e => setNuevoUsuario({...nuevoUsuario, username: e.target.value.toLowerCase()})} placeholder="Ej: karol.comercial" /></label>
-                    <label className="field">Nombre Completo <input required value={nuevoUsuario.nombre_completo} onChange={e => setNuevoUsuario({...nuevoUsuario, nombre_completo: e.target.value})} placeholder="Ej: Karol Pérez" /></label>
+                    <label className="field">Nombre Completo <input required value={nuevoUsuario.nombre_completo} onChange={e => setNuevoUsuario({...nuevoUsuario, nombre_completo: e.target.value})} placeholder="Ej: RODRIGUEZ RENGIFO KAROL LIZETTE" /></label>
                   </div>
                   <div className="grid2">
-                    <label className="field">Correo Electrónico (Para recuperar clave) <input required type="email" value={nuevoUsuario.correo} onChange={e => setNuevoUsuario({...nuevoUsuario, correo: e.target.value})} placeholder="usuario@bamocol.com" /></label>
+                    <label className="field">Correo Electrónico (Recibe PDFs si es comercial) <input required type="email" value={nuevoUsuario.correo} onChange={e => setNuevoUsuario({...nuevoUsuario, correo: e.target.value})} placeholder="usuario@bamocol.com" /></label>
                     <label className="field">Contraseña Inicial <input required type="password" value={nuevoUsuario.password} onChange={e => setNuevoUsuario({...nuevoUsuario, password: e.target.value})} placeholder="Mínimo 6 caracteres" /></label>
                   </div>
                   <label className="field">Rol de Acceso en BAMOCOL
