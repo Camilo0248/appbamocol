@@ -2,7 +2,6 @@ import { useState, useEffect } from 'react'
 import Select from 'react-select'
 import './index.css'
 
-// Detecta automáticamente si entra por el puerto 5173 local o desde cualquier red por el dominio público Ngrok
 const API_BASE = import.meta.env.VITE_API_URL || (
   window.location.port === '5173'
     ? `${window.location.protocol}//${window.location.hostname}:8000`
@@ -13,8 +12,20 @@ const LISTA_CO = [
   { codigo: '001', nombre: '001 - Cali' },
   { codigo: '002', nombre: '002 - Bogotá' },
   { codigo: '005', nombre: '005 - Aguachica' },
-  { codigo: '006', nombre: '006 - Villavicencio' }
+  { codigo: '006', nombre: '006 - Aguachica' }
 ]
+
+// Normaliza placas eliminando guiones, espacios o puntos (Ej: "LFL-503" -> "LFL503")
+const limpiarPlaca = (texto) => (texto || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+
+const obtenerFechaISO = (diasSumar = 0) => {
+  const d = new Date()
+  d.setDate(d.getDate() + diasSumar)
+  const yyyy = d.getFullYear()
+  const mm = String(d.getMonth() + 1).padStart(2, '0')
+  const dd = String(d.getDate()).padStart(2, '0')
+  return `${yyyy}-${mm}-${dd}`
+}
 
 function App() {
   const [usuarioActivo, setUsuarioActivo] = useState(() => {
@@ -27,6 +38,7 @@ function App() {
   const [procesandoAuth, setProcesandoAuth] = useState(false)
 
   const [vistaActual, setVistaActual] = useState('ordenes')
+  const [subVistaInventario, setSubVistaInventario] = useState('almacen') // 'almacen' | 'clientes' | 'auditoria'
 
   // --- Modal Moderno Centrado ---
   const [modal, setModal] = useState({
@@ -66,10 +78,14 @@ function App() {
     }, 80)
   }
 
-  // Estados para Órdenes, Consecutivo Híbrido por C.O., Remisiones, Kits e Inventario de Baños
+  // Estados principales
   const [ordenes, setOrdenes] = useState([])
   const [remisiones, setRemisiones] = useState([])
   const [resumenKits, setResumenKits] = useState([])
+  const [alistamientoAlmacen, setAlistamientoAlmacen] = useState([])
+  const [fechaFiltroAlmacen, setFechaFiltroAlmacen] = useState('')
+  const [placaFiltroAlmacen, setPlacaFiltroAlmacen] = useState('')
+
   const [inventarioBanos, setInventarioBanos] = useState({
     total_banos_en_servicio: 0,
     total_obras_activas: 0,
@@ -83,6 +99,7 @@ function App() {
   const [importandoExcel, setImportandoExcel] = useState(false)
   const [busquedaRM, setBusquedaRM] = useState('')
   const [filtroCO, setFiltroCO] = useState('')
+  const [soloAtrasadas, setSoloAtrasadas] = useState(false)
   const [fechaDesde, setFechaDesde] = useState('')
   const [fechaHasta, setFechaHasta] = useState('')
   const [ordenEditandoId, setOrdenEditandoId] = useState(null)
@@ -110,7 +127,7 @@ function App() {
     kits_programados: 1
   })
 
-  // Estados para Clientes
+  // Estados para Clientes y Direcciones Multi-Obra por Pedido (PD-...)
   const [clientes, setClientes] = useState([])
   const [cargandoClientes, setCargandoClientes] = useState(false)
   const [busquedaCliente, setBusquedaCliente] = useState('')
@@ -118,6 +135,8 @@ function App() {
   const [nuevoCliente, setNuevoCliente] = useState({
     nombre: '', nit: '', correo: '', telefono: '', direccion: '', nombre_comercial: '', correo_comercial: ''
   })
+  const [direccionesPorPedido, setDireccionesPorPedido] = useState({})
+  const [guardandoPedidoId, setGuardandoPedidoId] = useState(null)
 
   // Estados para Vehículos
   const [vehiculos, setVehiculos] = useState([])
@@ -137,10 +156,14 @@ function App() {
     if (!usuarioActivo) return
     if (vistaActual === 'ordenes') cargarTableroPrincipal()
     if (vistaActual === 'inventario') {
+      cargarAlistamientoAlmacen()
       cargarInventarioBanos()
       cargarResumenKits()
     }
-    if (vistaActual === 'clientes') cargarClientes()
+    if (vistaActual === 'clientes') {
+      cargarClientes()
+      if (ordenes.length === 0) cargarTableroPrincipal()
+    }
     if (vistaActual === 'vehiculos') cargarVehiculos()
     if (vistaActual === 'usuarios' && usuarioActivo.rol === 'ADMIN') cargarUsuarios()
   }, [vistaActual, usuarioActivo])
@@ -158,7 +181,17 @@ function App() {
   useEffect(() => {
     if (!usuarioActivo) return
     cargarInventarioBanos()
+    cargarAlistamientoAlmacen()
   }, [filtroCO, ordenes.length])
+
+  const cargarAlistamientoAlmacen = () => {
+    const params = new URLSearchParams()
+    if (filtroCO) params.append('co', filtroCO)
+    fetch(`${API_BASE}/api/inventario/alistamiento_almacen?${params.toString()}`)
+      .then(r => r.ok ? r.json() : [])
+      .then(data => setAlistamientoAlmacen(Array.isArray(data) ? data : []))
+      .catch(() => {})
+  }
 
   const cargarResumenKits = () => {
     const params = new URLSearchParams()
@@ -244,13 +277,14 @@ function App() {
   const cargarTableroPrincipal = async () => {
     setCargandoOrdenes(true)
     try {
-      const [resRem, resOrd, resCli, resVeh, resKits, resBanos] = await Promise.all([
+      const [resRem, resOrd, resCli, resVeh, resKits, resBanos, resAlm] = await Promise.all([
         fetch(`${API_BASE}/api/remisiones`).then(r => r.ok ? r.json() : []),
         fetch(`${API_BASE}/api/ordenes`).then(r => r.ok ? r.json() : []),
         fetch(`${API_BASE}/api/clientes`).then(r => r.ok ? r.json() : []),
         fetch(`${API_BASE}/api/vehiculos`).then(r => r.ok ? r.json() : []),
         fetch(`${API_BASE}/api/inventario/kits_por_vehiculo`).then(r => r.ok ? r.json() : []),
-        fetch(`${API_BASE}/api/inventario/banos_en_servicio`).then(r => r.ok ? r.json() : null)
+        fetch(`${API_BASE}/api/inventario/banos_en_servicio`).then(r => r.ok ? r.json() : null),
+        fetch(`${API_BASE}/api/inventario/alistamiento_almacen`).then(r => r.ok ? r.json() : [])
       ])
       setRemisiones(Array.isArray(resRem) ? resRem : [])
       setOrdenes(Array.isArray(resOrd) ? resOrd : [])
@@ -258,6 +292,7 @@ function App() {
       setVehiculos(Array.isArray(resVeh) ? resVeh : [])
       setResumenKits(Array.isArray(resKits) ? resKits : [])
       if (resBanos) setInventarioBanos(resBanos)
+      setAlistamientoAlmacen(Array.isArray(resAlm) ? resAlm : [])
       if (!ordenEditandoId) {
         consultarSiguienteRmPorCO(nuevaOrden.centro_operacion)
       }
@@ -318,6 +353,7 @@ function App() {
     const sinKits = nuevaOrden.linea_servicio === 'Aseo Industrial' || nuevaOrden.linea_servicio === 'Retiro de Baños'
     const payloadOrden = {
       ...nuevaOrden,
+      vehiculo_placa: limpiarPlaca(nuevaOrden.vehiculo_placa),
       kits_programados: sinKits ? 0 : nuevaOrden.kits_programados
     }
 
@@ -379,7 +415,7 @@ function App() {
       cliente_nombre: ord.cliente_nombre || '',
       sitio: ord.sitio || '',
       direccion: ord.direccion || '',
-      vehiculo_placa: ord.vehiculo_placa || '',
+      vehiculo_placa: limpiarPlaca(ord.vehiculo_placa || ''),
       conductores: ord.conductores || '',
       auxiliares: ord.auxiliares || '',
       cantidad_unidades: cantBanos,
@@ -392,7 +428,7 @@ function App() {
     setVistaActual('ordenes')
     setOrdenEditandoId(null)
     setRmManualDesbloqueado(false)
-    const hoy = new Date().toISOString().slice(0, 10)
+    const hoy = obtenerFechaISO(0)
     const esRetiro = tipoMovimiento === 'Retiro de Baños'
     const cantSugerida = esRetiro ? obra.banos_activos : 1
 
@@ -517,24 +553,63 @@ function App() {
       nombre_comercial: cli.nombre_comercial || '',
       correo_comercial: cli.correo_comercial || ''
     })
+
+    // Poblar las direcciones independientes de cada Pedido (PD-...) de este cliente
+    const mapaPedidos = {}
+    ordenes.forEach(o => {
+      if (o.cliente_nombre === cli.nombre && o.pedido_documento && o.pedido_documento.trim() !== '') {
+        const pd = o.pedido_documento.trim()
+        if (!mapaPedidos[pd] || (o.direccion && o.direccion.trim() !== '' && o.direccion !== 'Sin dirección')) {
+          mapaPedidos[pd] = (o.direccion && o.direccion !== 'Sin dirección') ? o.direccion : ''
+        }
+      }
+    })
+    setDireccionesPorPedido(mapaPedidos)
     desplazarAFormulario('form-cliente')
+  }
+
+  const guardarDireccionDePedido = (pedidoDoc) => {
+    const dirNueva = (direccionesPorPedido[pedidoDoc] || '').trim()
+    setGuardandoPedidoId(pedidoDoc)
+    fetch(`${API_BASE}/api/pedidos/direccion`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pedido_documento: pedidoDoc,
+        cliente_nombre: nuevoCliente.nombre,
+        direccion: dirNueva
+      })
+    })
+      .then(async res => {
+        const data = await res.json()
+        if (!res.ok) throw new Error(data.detail || "No se pudo actualizar la dirección de la obra")
+        mostrarNotificacion("Obra Actualizada", data.mensaje, "exito")
+        cargarTableroPrincipal()
+      })
+      .catch(err => mostrarNotificacion("Error", err.message, "error"))
+      .finally(() => setGuardandoPedidoId(null))
   }
 
   const cancelarEdicionCliente = () => {
     setClienteEditandoId(null)
+    setDireccionesPorPedido({})
     setNuevoCliente({ nombre: '', nit: '', correo: '', telefono: '', direccion: '', nombre_comercial: '', correo_comercial: '' })
   }
 
   const manejarEnvioVehiculo = (e) => {
     e.preventDefault()
+    const payloadVehiculo = {
+      ...nuevoVehiculo,
+      placa: limpiarPlaca(nuevoVehiculo.placa)
+    }
     fetch(`${API_BASE}/api/vehiculos`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(nuevoVehiculo)
+      body: JSON.stringify(payloadVehiculo)
     })
       .then(async res => { if (!res.ok) throw new Error("La placa ya está registrada o hubo un error."); return res.json() })
       .then(() => {
-        mostrarNotificacion("Vehículo Registrado", `La placa ${nuevoVehiculo.placa} fue añadida a la flota de BAMOCOL.`, "exito")
+        mostrarNotificacion("Vehículo Registrado", `La placa ${payloadVehiculo.placa} fue añadida a la flota de BAMOCOL.`, "exito")
         setNuevoVehiculo({ placa: '', sucursal: 'CALI', marca: '', linea_vehiculo: '', tipo: 'Bañero', capacidad_desechos_m3: 0, capacidad_agua_m3: 0 })
         cargarVehiculos()
       })
@@ -723,13 +798,25 @@ function App() {
 
   const puedeEditarOperacion = usuarioActivo.rol === 'ADMIN' || usuarioActivo.rol === 'OPERACIONES'
   const termino = busquedaRM.toLowerCase()
+  const terminoPlacaNorm = limpiarPlaca(busquedaRM)
+  const hoyISO = obtenerFechaISO(0)
+
+  // Contabilizar remisiones atrasadas (Programadas con fecha menor a hoy)
+  const totalOrdenesAtrasadas = ordenes.filter(
+    ord => ord.estado === 'Programada' && ord.fecha && ord.fecha < hoyISO && (!filtroCO || (ord.centro_operacion || '001') === filtroCO)
+  ).length
 
   const ordenesPendientes = ordenes.filter(ord => {
     const cumpleCO = !filtroCO || (ord.centro_operacion || '001') === filtroCO
+    const esAtrasada = ord.estado === 'Programada' && ord.fecha && ord.fecha < hoyISO
+    if (soloAtrasadas && !esAtrasada) return false
+
+    const placaOrdNorm = limpiarPlaca(ord.vehiculo_placa || '')
     const cumpleTexto =
       ord.numero_rm.toLowerCase().includes(termino) ||
       ord.cliente_nombre.toLowerCase().includes(termino) ||
       (ord.vehiculo_placa || '').toLowerCase().includes(termino) ||
+      (terminoPlacaNorm && placaOrdNorm.includes(terminoPlacaNorm)) ||
       (ord.conductores || '').toLowerCase().includes(termino) ||
       (ord.pedido_documento || '').toLowerCase().includes(termino)
     return ord.estado !== 'Cerrada' && cumpleCO && cumpleTexto
@@ -737,10 +824,12 @@ function App() {
 
   const historialRemisiones = remisiones.filter(rem => {
     const cumpleCO = !filtroCO || (rem.centro_operacion || '001') === filtroCO
+    const placaRemNorm = limpiarPlaca(rem.vehiculo_placa || '')
     const coincideTexto =
       rem.numero_rm.toLowerCase().includes(termino) ||
       rem.cliente.toLowerCase().includes(termino) ||
       (rem.vehiculo_placa || '').toLowerCase().includes(termino) ||
+      (terminoPlacaNorm && placaRemNorm.includes(terminoPlacaNorm)) ||
       (rem.conductores || '').toLowerCase().includes(termino)
 
     const fechaStr = rem.hora_final ? rem.hora_final.slice(0, 10) : ''
@@ -748,6 +837,17 @@ function App() {
     const cumpleHasta = !fechaHasta || fechaStr <= fechaHasta
     return cumpleCO && coincideTexto && cumpleDesde && cumpleHasta
   })
+
+  // Filtro de Alistamiento de Almacén por Fecha y por Placa normalizada
+  const alistamientoFiltrado = alistamientoAlmacen.filter(item => {
+    const cumpleFecha = !fechaFiltroAlmacen || item.fecha === fechaFiltroAlmacen
+    const busqPlaca = limpiarPlaca(placaFiltroAlmacen)
+    const cumplePlaca = !busqPlaca || limpiarPlaca(item.vehiculo_placa).includes(busqPlaca)
+    return cumpleFecha && cumplePlaca
+  })
+
+  const totalBanosAlmacen = alistamientoFiltrado.reduce((acc, x) => acc + (x.total_banos_asignados || 0), 0)
+  const totalKitsAlmacen = alistamientoFiltrado.reduce((acc, x) => acc + (x.total_kits_apartar || 0), 0)
 
   const obrasInventarioFiltradas = (inventarioBanos.detalle_obras || []).filter(obra => {
     const q = busquedaInventario.toLowerCase()
@@ -801,6 +901,21 @@ function App() {
     return Array.from(mapaObras.entries()).map(([direccion, origen]) => ({ direccion, origen }))
   })()
 
+  // Obtener resumen de pedidos (PD-...) por cliente para mostrar en el Directorio de Clientes
+  const obtenerResumenPedidosCliente = (nombreCliente) => {
+    const mapa = new Map()
+    ordenes.forEach(o => {
+      if (o.cliente_nombre === nombreCliente && o.pedido_documento && o.pedido_documento.trim() !== '') {
+        const pd = o.pedido_documento.trim()
+        const dir = (o.direccion && o.direccion !== 'Sin dirección') ? o.direccion.trim() : ''
+        if (!mapa.has(pd) || dir !== '') {
+          mapa.set(pd, dir)
+        }
+      }
+    })
+    return Array.from(mapa.entries()).map(([pedido, direccion]) => ({ pedido, direccion }))
+  }
+
   return (
     <div className="shell">
       {renderizarModal()}
@@ -820,29 +935,29 @@ function App() {
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', marginTop: '6px' }}>
             <button className={`btn ${vistaActual === 'ordenes' ? '' : 'sec'} sm`} onClick={() => setVistaActual('ordenes')}>
-               Rutas y Remisiones
+              📋 Rutas y Remisiones
             </button>
             <button className={`btn ${vistaActual === 'inventario' ? '' : 'sec'} sm`} onClick={() => setVistaActual('inventario')}>
-               Inventario en Campo
+              🚽 Inventario en Campo
             </button>
             <button className={`btn ${vistaActual === 'clientes' ? '' : 'sec'} sm`} onClick={() => setVistaActual('clientes')}>
-               Directorio de Clientes
+              🏢 Directorio de Clientes
             </button>
             {puedeEditarOperacion && (
               <button className={`btn ${vistaActual === 'vehiculos' ? '' : 'sec'} sm`} onClick={() => setVistaActual('vehiculos')}>
-                 Flota de Vehículos
+                🚛 Flota de Vehículos
               </button>
             )}
             {usuarioActivo.rol === 'ADMIN' && (
               <button className={`btn ${vistaActual === 'usuarios' ? '' : 'sec'} sm`} onClick={() => setVistaActual('usuarios')}>
-                 Usuarios y Roles
+                👥 Usuarios y Roles
               </button>
             )}
             <button className={`btn ${vistaActual === 'cuenta' ? '' : 'sec'} sm`} onClick={() => setVistaActual('cuenta')}>
-               Mi Cuenta / Clave
+              🔒 Mi Cuenta / Clave
             </button>
             <button className="btn sec sm" onClick={cerrarSesion} style={{ color: '#FB923C', borderColor: '#9A3412' }}>
-               Cerrar Sesión
+              🚪 Cerrar Sesión
             </button>
           </div>
         </div>
@@ -854,8 +969,8 @@ function App() {
             <span className="e">BAMOCOL S.A. · Rol: {usuarioActivo.rol}</span>
             <span className="h">
               {vistaActual === 'ordenes' && 'Órdenes de Servicio y Conciliación Siesa'}
-              {vistaActual === 'inventario' && 'Inventario de Baños en Servicio y Control de Kits'}
-              {vistaActual === 'clientes' && 'Gestión de Clientes Corporativos'}
+              {vistaActual === 'inventario' && 'Almacén de Kits e Inventario de Baños'}
+              {vistaActual === 'clientes' && 'Gestión de Clientes Corporativos y Multi-Obra'}
               {vistaActual === 'vehiculos' && 'Asignación de Flota'}
               {vistaActual === 'usuarios' && 'Administración de Usuarios y Roles'}
               {vistaActual === 'cuenta' && 'Seguridad de Mi Cuenta'}
@@ -875,7 +990,7 @@ function App() {
                   <input 
                     type="text" 
                     className="search-input"
-                    placeholder="🔍 Buscar por RM, Pedido, Placa, Conductor o Cliente..." 
+                    placeholder="🔍 Buscar por RM, Pedido, Placa (Ej: LFL503), Conductor o Cliente..." 
                     value={busquedaRM} 
                     onChange={(e) => setBusquedaRM(e.target.value)} 
                   />
@@ -907,6 +1022,42 @@ function App() {
                     </button>
                   </div>
                 </div>
+
+                {/* ALERTA AUTOMÁTICA DE REMISIONES ATRASADAS */}
+                {totalOrdenesAtrasadas > 0 && (
+                  <div
+                    style={{
+                      marginTop: '10px',
+                      padding: '10px 14px',
+                      borderRadius: '10px',
+                      background: 'rgba(194, 65, 12, 0.18)',
+                      border: '1px solid #EA580C',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: '10px'
+                    }}
+                  >
+                    <span className="small" style={{ color: '#FDBA74' }}>
+                      ⚠️ <b>Atención Operaciones:</b> Hay <b>{totalOrdenesAtrasadas} remisión(es) atrasada(s)</b> de fechas anteriores que siguen en estado Programada sin cerrar ni anular. (No se mezclan con la ruta del día actual en la App).
+                    </span>
+                    <button
+                      type="button"
+                      className="btn sec sm"
+                      onClick={() => setSoloAtrasadas(!soloAtrasadas)}
+                      style={{
+                        minHeight: '30px',
+                        padding: '0 12px',
+                        borderColor: '#EA580C',
+                        color: soloAtrasadas ? '#FFFFFF' : '#FDBA74',
+                        background: soloAtrasadas ? '#C2410C' : 'transparent'
+                      }}
+                    >
+                      {soloAtrasadas ? '📋 Ver Todas las Pendientes' : `⚠️ Filtrar Solo Atrasadas (${totalOrdenesAtrasadas})`}
+                    </button>
+                  </div>
+                )}
               </div>
 
               {puedeEditarOperacion && (
@@ -919,7 +1070,7 @@ function App() {
                       <input type="file" accept=".xlsx, .xls" style={{ display: 'none' }} onChange={manejarImportacionExcel} disabled={importandoExcel} />
                     </label>
                     <span className="muted small" style={{ textAlign: 'center' }}>
-                      Detecta automáticamente <b>C.O.</b>, Celular, E-mail, Comercial, Baños, <b>Kits (2 Papel + 1 Químico)</b>, recuerda la dirección por <b>Pedido (PD-...)</b> y alerta si faltan consecutivos RM.
+                      Detecta automáticamente <b>C.O.</b>, Celular, E-mail, Comercial, Baños, <b>Kits (2 Papel + 1 Químico)</b>, recuerda la dirección independiente de cada <b>Pedido (PD-...)</b> y alerta si faltan consecutivos RM.
                     </span>
                   </div>
                   
@@ -947,7 +1098,7 @@ function App() {
                     </div>
                     <form onSubmit={manejarEnvioOrdenManual} style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                       
-                      {/* Fila 1: Centro de Operación + Línea de Servicio (4 tipos) */}
+                      {/* Fila 1: Centro de Operación + Línea de Servicio */}
                       <div style={{ display: 'flex', gap: '8px' }}>
                         <select
                           required
@@ -972,10 +1123,10 @@ function App() {
                           }} 
                           style={{ flex: 1.3, fontWeight: '600' }}
                         >
-                          <option value="Aseo Sanitario"> Aseo Sanitario </option>
-                          <option value="Instalación de Baños"> Instalación de Baños </option>
-                          <option value="Retiro de Baños"> Retiro de Baños </option>
-                          <option value="Aseo Industrial"> Aseo Industrial </option>
+                          <option value="Aseo Sanitario">🚽 Aseo Sanitario (2 Fotos + 1 Kit)</option>
+                          <option value="Instalación de Baños">🟢 Instalación de Baños (+ Suma / 1 Foto + 1 Kit)</option>
+                          <option value="Retiro de Baños">🟠 Retiro de Baños (- Resta / 1 Foto / 0 Kits)</option>
+                          <option value="Aseo Industrial">🏭 Aseo Industrial (1 Foto + m³)</option>
                         </select>
                       </div>
 
@@ -1009,8 +1160,8 @@ function App() {
                         <input
                           type="text"
                           className="mono"
-                          placeholder="Pedido (Ej: PD -00013569)"
-                          title="Pedido Siesa de la Obra (Opcional)"
+                          placeholder="Pedido (Ej: PD -00013327)"
+                          title="Pedido Siesa de la Obra (Cada PD guarda su propia dirección independiente)"
                           value={nuevaOrden.pedido_documento}
                           onChange={e => setNuevaOrden({ ...nuevaOrden, pedido_documento: e.target.value.toUpperCase() })}
                           style={{ flex: 1 }}
@@ -1045,14 +1196,16 @@ function App() {
                         }}
                       />
 
-                      {/* Fila 4: Dirección Multi-Obra y Placa */}
+                      {/* Fila 4: Dirección Multi-Obra y Placa (Auto-limpiada sin guiones) */}
                       <div style={{ display: 'flex', gap: '8px' }}>
                         <input 
                           type="text" 
                           placeholder={
-                            obrasDelClienteActivo.length > 0
-                              ? `Dirección / Obra (${obrasDelClienteActivo.length} guardada(s) para este cliente)`
-                              : "Dirección / Obra (Se guardará para este Pedido Siesa)"
+                            nuevaOrden.pedido_documento
+                              ? `Dirección exclusiva para obra ${nuevaOrden.pedido_documento}`
+                              : obrasDelClienteActivo.length > 0
+                                ? `Dirección / Obra (${obrasDelClienteActivo.length} guardada(s) para este cliente)`
+                                : "Dirección / Obra"
                           }
                           list="lista-obras-cliente"
                           value={nuevaOrden.direccion} 
@@ -1069,15 +1222,16 @@ function App() {
 
                         <input 
                           type="text" 
-                          placeholder="Placa (Ej: LFL553)" 
+                          className="mono"
+                          placeholder="Placa (Ej: LFL503)" 
                           required
                           list="lista-placas"
                           value={nuevaOrden.vehiculo_placa} 
-                          onChange={e => setNuevaOrden({...nuevaOrden, vehiculo_placa: e.target.value.toUpperCase()})} 
-                          style={{ flex: 1 }} 
+                          onChange={e => setNuevaOrden({...nuevaOrden, vehiculo_placa: limpiarPlaca(e.target.value)})} 
+                          style={{ flex: 1, fontWeight: '700' }} 
                         />
                         <datalist id="lista-placas">
-                          {vehiculos.map(v => <option key={v.placa} value={v.placa} />)}
+                          {vehiculos.map(v => <option key={v.placa} value={limpiarPlaca(v.placa)} />)}
                         </datalist>
                       </div>
 
@@ -1144,7 +1298,7 @@ function App() {
                           {nuevaOrden.linea_servicio === 'Retiro de Baños' ? (
                             <span>🟠 <b>Retiro de Obra:</b> Se descontarán <b>{nuevaOrden.cantidad_unidades} baño(s)</b> del inventario activo de esta obra (<b>0 Kits consumidos</b> · 1 foto por baño).</span>
                           ) : (
-                            <span> <b>Insumos asignados:</b> {nuevaOrden.kits_programados} Kit(s) = <b>{nuevaOrden.kits_programados * 2} Rollos Papel Higiénico</b> + <b>{nuevaOrden.kits_programados} Químico(s)</b></span>
+                            <span>🧻 <b>Insumos asignados:</b> {nuevaOrden.kits_programados} Kit(s) = <b>{nuevaOrden.kits_programados * 2} Rollos Papel Higiénico</b> + <b>{nuevaOrden.kits_programados} Químico(s)</b></span>
                           )}
                         </div>
                       )}
@@ -1165,17 +1319,22 @@ function App() {
               {/* TABLA PENDIENTES */}
               <div className="card">
                 <div className="row">
-                  <div className="lbl">Rutas Pendientes por Ejecutar</div>
+                  <div className="lbl">
+                    {soloAtrasadas ? '⚠️ Remisiones Atrasadas Pendientes de Gestión' : 'Rutas Pendientes por Ejecutar'}
+                  </div>
                   <span className="chip">{ordenesPendientes.length} En Tablero</span>
                 </div>
                 {cargandoOrdenes ? <div className="muted small">Cargando...</div> : (
                   <div style={{ overflowX: 'auto' }}>
                     <table>
-                      <thead><tr><th>C.O. / N° RM</th><th>Fecha</th><th>Cliente / Obra y Detalle</th><th>Vehículo / Insumos</th><th>Acciones</th></tr></thead>
+                      <thead><tr><th>C.O. / N° RM</th><th>Fecha Siesa</th><th>Cliente / Obra y Detalle</th><th>Vehículo / Insumos</th><th>Acciones</th></tr></thead>
                       <tbody>
                         {ordenesPendientes.length === 0 ? <tr><td colSpan="5" className="muted small" style={{textAlign:'center'}}>No hay resultados.</td></tr> : (
                           ordenesPendientes.map(ord => {
                             const kitsOrd = ord.kits_programados !== undefined && ord.kits_programados !== null ? ord.kits_programados : ord.cantidad_unidades
+                            const placaLimpia = limpiarPlaca(ord.vehiculo_placa)
+                            const estaAtrasada = ord.estado === 'Programada' && ord.fecha && ord.fecha < hoyISO
+
                             return (
                               <tr key={ord.id}>
                                 <td style={{fontWeight: '600'}} className="mono">
@@ -1183,11 +1342,30 @@ function App() {
                                   {ord.numero_rm}<br/>
                                   <span className="muted small">{ord.pedido_documento || 'Manual'}</span>
                                 </td>
-                                <td>{ord.fecha}</td>
+                                <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                                  <div>{ord.fecha}</div>
+                                  {estaAtrasada && (
+                                    <div style={{ marginTop: '4px' }}>
+                                      <span
+                                        className="chip warn"
+                                        style={{
+                                          fontSize: '11px',
+                                          padding: '2px 8px',
+                                          whiteSpace: 'nowrap',
+                                          fontWeight: '700'
+                                        }}
+                                      >
+                                        ⚠️ Remisión atrasada del {ord.fecha}
+                                      </span>
+                                    </div>
+                                  )}
+                                </td>
                                 <td>
                                   <b>{ord.cliente_nombre}</b>
                                   {ord.direccion ? (
-                                    <div className="muted small">📍 {ord.direccion}</div>
+                                    <div className="muted small">
+                                      📍 {ord.direccion} {ord.pedido_documento ? `(${ord.pedido_documento})` : ''}
+                                    </div>
                                   ) : (
                                     <div className="small" style={{ color: '#F59E0B', fontWeight: '600' }}>
                                       📍 Sin dirección de obra (Asignar en Editar)
@@ -1196,8 +1374,8 @@ function App() {
                                   {ord.sitio && <div className="muted small">{ord.sitio}</div>}
                                 </td>
                                 <td className="mono">
-                                  {ord.vehiculo_placa ? (
-                                    <b>{ord.vehiculo_placa}</b>
+                                  {placaLimpia ? (
+                                    <b>{placaLimpia}</b>
                                   ) : (
                                     <span className="chip warn" style={{ fontSize: '11px', padding: '2px 7px' }}>⚠️ Asignar Placa</span>
                                   )}
@@ -1206,14 +1384,14 @@ function App() {
                                     {ord.linea_servicio === 'Aseo Industrial'
                                       ? '🏭 Industrial'
                                       : ord.linea_servicio === 'Instalación de Baños'
-                                        ? `Instalar ${ord.cantidad_unidades} Baño(s) ·  ${kitsOrd} Kit(s)`
+                                        ? `🟢 Instalar ${ord.cantidad_unidades} Baño(s) · 🧻 ${kitsOrd} Kit(s)`
                                         : ord.linea_servicio === 'Retiro de Baños'
-                                          ? `Retirar ${ord.cantidad_unidades} Baño(s) · 0 Kits`
-                                          : `${ord.cantidad_unidades} Baño(s) ·  ${kitsOrd} Kit(s)`}
+                                          ? `🟠 Retirar ${ord.cantidad_unidades} Baño(s) · 0 Kits`
+                                          : `🚽 ${ord.cantidad_unidades} Baño(s) · 🧻 ${kitsOrd} Kit(s)`}
                                   </span>
                                   {(ord.conductores || ord.auxiliares) && (
                                     <div className="muted small" style={{ fontFamily: 'var(--sans)', marginTop: '2px' }}>
-                                       {ord.conductores || 'S/C'} {ord.auxiliares ? `/ Aux: ${ord.auxiliares}` : ''}
+                                      👷 {ord.conductores || 'S/C'} {ord.auxiliares ? `/ Aux: ${ord.auxiliares}` : ''}
                                     </div>
                                   )}
                                 </td>
@@ -1259,15 +1437,16 @@ function App() {
                               </td>
                               <td>
                                 <b>{rem.cliente}</b>
+                                {rem.sitio && <div className="muted small">📍 Obra: {rem.sitio}</div>}
                                 {rem.observaciones && <div className="muted small">{rem.observaciones}</div>}
                                 {rem.alertas && <div className="small" style={{ color: '#D97706', fontWeight: '600' }}>⚠️ {rem.alertas}</div>}
                               </td>
                               <td>
-                                <span className="mono" style={{ fontWeight: '600' }}>{rem.vehiculo_placa}</span>
+                                <span className="mono" style={{ fontWeight: '600' }}>{limpiarPlaca(rem.vehiculo_placa)}</span>
                                 {(rem.conductores || rem.auxiliares) && (
                                   <div className="muted small">
-                                     <b>Cond:</b> {rem.conductores || 'N/A'}<br/>
-                                     <b>Aux:</b> {rem.auxiliares || 'N/A'}
+                                    👷 <b>Cond:</b> {rem.conductores || 'N/A'}<br/>
+                                    🧤 <b>Aux:</b> {rem.auxiliares || 'N/A'}
                                   </div>
                                 )}
                               </td>
@@ -1282,7 +1461,7 @@ function App() {
                                       className="btn sm" 
                                       style={{ minHeight: '32px', padding: '0 10px', textDecoration: 'none', fontSize: '13px' }}
                                     >
-                                       Ver PDF
+                                      📄 Ver PDF
                                     </a>
                                     <button
                                       onClick={() => reenviarCorreo(rem.numero_rm)}
@@ -1308,265 +1487,432 @@ function App() {
             </div>
           )}
 
-{/* ================= NUEVO MÓDULO DEDICADO: INVENTARIO EN CAMPO Y KITS ================= */}
+          {/* ================= MÓDULO DE INVENTARIO CON 3 SUB-PESTAÑAS LIMPIAS ================= */}
           {vistaActual === 'inventario' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
 
-              {/* BARRA SUPERIOR DE FILTROS E INDICADORES DEL INVENTARIO */}
-              <div className="card">
-                <div className="filter-bar">
-                  <input
-                    type="text"
-                    className="search-input"
-                    placeholder="🔍 Buscar en inventario por Cliente, Pedido (PD-...), Ubicación o Comercial..."
-                    value={busquedaInventario}
-                    onChange={e => setBusquedaInventario(e.target.value)}
-                  />
+              {/* SELECTOR DE SUB-PESTAÑAS PARA NO SATURAR LA PANTALLA */}
+              <div className="card" style={{ padding: '12px 16px' }}>
+                <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className={`btn ${subVistaInventario === 'almacen' ? '' : 'sec'} sm`}
+                      onClick={() => setSubVistaInventario('almacen')}
+                    >
+                      📦 1. Alistamiento Almacén (Por Placa y Fecha)
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn ${subVistaInventario === 'clientes' ? '' : 'sec'} sm`}
+                      onClick={() => setSubVistaInventario('clientes')}
+                    >
+                      🚽 2. Baños Instalados en Clientes ({inventarioBanos.total_banos_en_servicio})
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn ${subVistaInventario === 'auditoria' ? '' : 'sec'} sm`}
+                      onClick={() => setSubVistaInventario('auditoria')}
+                    >
+                      📊 3. Auditoría de Kits (RMs Cerradas)
+                    </button>
+                  </div>
+
                   <select
                     value={filtroCO}
                     onChange={e => setFiltroCO(e.target.value)}
-                    style={{ width: '155px', flex: '0 0 auto' }}
+                    style={{ width: '155px' }}
                   >
                     <option value="">Todos los C.O.</option>
                     {LISTA_CO.map(co => <option key={co.codigo} value={co.codigo}>C.O. {co.nombre}</option>)}
                   </select>
-                  <select
-                    value={filtroComercialInv}
-                    onChange={e => setFiltroComercialInv(e.target.value)}
-                    style={{ width: '240px', flex: '0 0 auto' }}
-                  >
-                    <option value="">👤 Todos los Comerciales</option>
-                    {(inventarioBanos.comerciales_disponibles || []).map(com => (
-                      <option key={com} value={com}>
-                        {com.toUpperCase().includes('BAMOCOL') ? 'BAMOCOL (Venta Directa)' : com}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div style={{ display: 'flex', gap: '10px', marginTop: '12px', flexWrap: 'wrap' }}>
-                  <span className="chip good" style={{ fontSize: '14px', padding: '6px 14px', fontWeight: '700' }}>
-                     {totalBanosFiltrados} Baño(s) Asignados en Servicio
-                  </span>
-                  <span className="chip" style={{ fontSize: '13px', padding: '6px 14px' }}>
-                    🏗️ {obrasInventarioFiltradas.length} Obra(s) / Pedido(s) Activos
-                  </span>
-                  <span className="chip" style={{ fontSize: '13px', padding: '6px 14px' }}>
-                     {new Set(obrasInventarioFiltradas.map(o => o.cliente_nombre)).size} Cliente(s) Activos
-                  </span>
                 </div>
               </div>
 
-              {/* TABLA PRINCIPAL DE INVENTARIO DE BAÑOS EN CAMPO */}
-              <div className="card">
-                <div className="row" style={{ marginBottom: '6px' }}>
-                  <div>
-                    <div className="lbl"> Control de Baños Instalados por Cliente y Obra (Pedido Siesa)</div>
-                    <span className="muted small">
-                      Resumen consolidado por obra activa con fechas de instalación, último aseo, ubicación y comercial.
+              {/* --- SUB-PESTAÑA 1: ALISTAMIENTO DE ALMACÉN POR VEHÍCULO Y FECHA --- */}
+              {subVistaInventario === 'almacen' && (
+                <div className="card">
+                  <div className="row" style={{ marginBottom: '10px', flexWrap: 'wrap', gap: '10px' }}>
+                    <div>
+                      <div className="lbl">📦 Alistamiento Físico de Almacén por Vehículo y Fecha</div>
+                      <span className="muted small">
+                        Indica cuántos baños y cuántos <b>Kits físicos (2 Rollos de Papel + 1 Químico)</b> debe apartar almacén para cada placa según el día de su ruta.
+                      </span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                      <button
+                        type="button"
+                        className={`btn ${fechaFiltroAlmacen === '' ? '' : 'sec'} sm`}
+                        onClick={() => setFechaFiltroAlmacen('')}
+                        style={{ minHeight: '32px', padding: '0 10px', fontSize: '12.5px' }}
+                      >
+                        📅 Todas las Fechas
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn ${fechaFiltroAlmacen === obtenerFechaISO(0) ? '' : 'sec'} sm`}
+                        onClick={() => setFechaFiltroAlmacen(obtenerFechaISO(0))}
+                        style={{ minHeight: '32px', padding: '0 10px', fontSize: '12.5px' }}
+                      >
+                        📍 Hoy ({obtenerFechaISO(0)})
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn ${fechaFiltroAlmacen === obtenerFechaISO(1) ? '' : 'sec'} sm`}
+                        onClick={() => setFechaFiltroAlmacen(obtenerFechaISO(1))}
+                        style={{ minHeight: '32px', padding: '0 10px', fontSize: '12.5px' }}
+                      >
+                        🌅 Mañana ({obtenerFechaISO(1)})
+                      </button>
+                      <input
+                        type="date"
+                        className="date-input"
+                        value={fechaFiltroAlmacen}
+                        onChange={e => setFechaFiltroAlmacen(e.target.value)}
+                        title="Filtrar fecha específica"
+                      />
+                      <input
+                        type="text"
+                        className="mono"
+                        placeholder="🔍 Placa (Ej: LFL503)"
+                        value={placaFiltroAlmacen}
+                        onChange={e => setPlacaFiltroAlmacen(limpiarPlaca(e.target.value))}
+                        style={{ width: '165px' }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Tarjetas resumen del filtro actual de Almacén */}
+                  <div style={{ display: 'flex', gap: '10px', marginBottom: '14px', flexWrap: 'wrap' }}>
+                    <span className="chip good" style={{ fontSize: '13.5px', padding: '6px 14px', fontWeight: '700' }}>
+                      🚛 {alistamientoFiltrado.length} Ruta(s) / Vehículo(s)
+                    </span>
+                    <span className="chip" style={{ fontSize: '13.5px', padding: '6px 14px', fontWeight: '700' }}>
+                      🚽 {totalBanosAlmacen} Baño(s) Asignados
+                    </span>
+                    <span className="chip warn" style={{ fontSize: '13.5px', padding: '6px 14px', fontWeight: '700' }}>
+                      📦 Apartar en Almacén: {totalKitsAlmacen} Kit(s) = {totalKitsAlmacen * 2} Rollos Papel + {totalKitsAlmacen} Químico(s)
                     </span>
                   </div>
-                </div>
 
-                <div>
-                  <table style={{ width: '100%', tableLayout: 'fixed', borderCollapse: 'collapse' }}>
-                    <thead>
-                      <tr>
-                        <th style={{ width: '25%' }}>Cliente / Pedido Obra</th>
-                        <th style={{ width: '13%', textAlign: 'center' }}>Baños Asignados</th>
-                        <th style={{ width: '19%' }}>Instalación / Últ. Aseo</th>
-                        <th style={{ width: '19%' }}>Ubicación Instalada</th>
-                        <th style={{ width: '14%' }}>Comercial Asignado</th>
-                        <th style={{ width: '10%', textAlign: 'right' }}>Acciones</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {obrasInventarioFiltradas.length === 0 ? (
+                  <div>
+                    <table style={{ width: '100%', tableLayout: 'fixed', borderCollapse: 'collapse' }}>
+                      <thead>
                         <tr>
-                          <td colSpan="6" className="muted small" style={{ textAlign: 'center', padding: '20px' }}>
-                            No se encontraron baños en servicio con los filtros seleccionados.
-                          </td>
+                          <th style={{ width: '14%' }}>Fecha Ruta</th>
+                          <th style={{ width: '16%' }}>Placa Vehículo</th>
+                          <th style={{ width: '14%', textAlign: 'center' }}>Baños Asignados</th>
+                          <th style={{ width: '15%', textAlign: 'center' }}>Kits a Apartar</th>
+                          <th style={{ width: '25%' }}>Desglose Físico para Almacén</th>
+                          <th style={{ width: '16%' }}>RMs Programadas</th>
                         </tr>
-                      ) : (
-                        obrasInventarioFiltradas.map(obra => {
-                          const comRaw = obra.comercial_asignado || 'Sin asignar'
-                          const nombreComercialLimpio = comRaw.toUpperCase().includes('BAMOCOL')
-                            ? ' BAMOCOL (Directo)'
-                            : comRaw
-
-                          return (
-                            <tr key={obra.clave_obra} style={{ verticalAlign: 'middle' }}>
-                              {/* Columna 1: Cliente, Pedido y Teléfono */}
-                              <td style={{ whiteSpace: 'normal', wordBreak: 'break-word', paddingRight: '10px' }}>
-                                <div style={{ fontWeight: '700', fontSize: '13.5px', lineHeight: '1.3', color: '#F3F4F6' }}>
-                                  {obra.cliente_nombre}
-                                </div>
-                                <div className="mono muted small" style={{ marginTop: '4px', whiteSpace: 'nowrap' }}>
-                                  C.O. {obra.centro_operacion} · <b style={{ color: '#A7F3D0' }}>{obra.pedido_documento}</b>
-                                </div>
-                                {obra.telefono && obra.telefono !== 'No registrado' && (
-                                  <div className="muted small" style={{ marginTop: '2px', whiteSpace: 'nowrap' }}>
-                                    📞 {obra.telefono}
+                      </thead>
+                      <tbody>
+                        {alistamientoFiltrado.length === 0 ? (
+                          <tr>
+                            <td colSpan="6" className="muted small" style={{ textAlign: 'center', padding: '22px' }}>
+                              No hay rutas pendientes de alistamiento para la fecha o placa seleccionada.
+                            </td>
+                          </tr>
+                        ) : (
+                          alistamientoFiltrado.map(row => (
+                            <tr key={row.clave} style={{ verticalAlign: 'middle' }}>
+                              <td className="mono" style={{ fontWeight: '700', whiteSpace: 'nowrap', fontSize: '13.5px' }}>
+                                📅 {row.fecha}
+                              </td>
+                              <td className="mono" style={{ whiteSpace: 'nowrap' }}>
+                                {row.vehiculo_placa === 'SIN PLACA ASIGNADA' ? (
+                                  <span className="chip warn" style={{ fontSize: '11.5px' }}>⚠️ SIN PLACA</span>
+                                ) : (
+                                  <span className="chip good" style={{ fontSize: '13.5px', fontWeight: '700', padding: '4px 12px' }}>
+                                    🚛 {row.vehiculo_placa}
+                                  </span>
+                                )}
+                                {row.conductores && (
+                                  <div className="muted small" style={{ marginTop: '3px', fontFamily: 'var(--sans)' }}>
+                                    👷 {row.conductores}
                                   </div>
                                 )}
                               </td>
-
-                              {/* Columna 2: Baños Asignados (Sin partir línea) */}
+                              <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
+                                <span className="chip" style={{ fontSize: '13px', fontWeight: '700', padding: '5px 12px' }}>
+                                  🚽 {row.total_banos_asignados} Baño(s)
+                                </span>
+                              </td>
                               <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
                                 <span
                                   className="chip good"
                                   style={{
-                                    fontSize: '13px',
+                                    fontSize: '13.5px',
                                     fontWeight: '700',
-                                    padding: '5px 12px',
-                                    whiteSpace: 'nowrap'
+                                    padding: '5px 14px',
+                                    background: 'rgba(88, 166, 24, 0.25)',
+                                    border: '1px solid #58A618'
                                   }}
                                 >
-                                   {obra.banos_activos} Baño(s)
+                                  📦 {row.total_kits_apartar} Kit(s)
                                 </span>
                               </td>
-
-                              {/* Columna 3: Fechas y RM (En 3 renglones limpios sin partir guiones) */}
                               <td className="mono small" style={{ whiteSpace: 'nowrap' }}>
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                                  <div style={{ whiteSpace: 'nowrap' }}>
-                                     <b>Inicio:</b> {obra.fecha_instalacion}
+                                <div style={{ fontWeight: '700', color: '#F3F4F6' }}>
+                                  🧻 {row.papel_apartar_rollos} Rollos Papel Higiénico
+                                </div>
+                                <div style={{ color: '#A7F3D0', marginTop: '2px' }}>
+                                  🧪 {row.quimico_apartar_unidades} Unid. Químico
+                                </div>
+                              </td>
+                              <td className="mono muted small" style={{ whiteSpace: 'normal', wordBreak: 'break-word' }}>
+                                <b>{row.total_remisiones} RM(s):</b><br/>
+                                {row.detalle_rms.slice(0, 4).join(', ')}
+                                {row.detalle_rms.length > 4 ? ` (+${row.detalle_rms.length - 4} más)` : ''}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* --- SUB-PESTAÑA 2: BAÑOS INSTALADOS EN CLIENTES (OBRAS ACTIVAS) --- */}
+              {subVistaInventario === 'clientes' && (
+                <div className="card">
+                  <div className="filter-bar" style={{ marginBottom: '12px' }}>
+                    <input
+                      type="text"
+                      className="search-input"
+                      placeholder="🔍 Buscar por Cliente, Pedido (PD-...), Ubicación o Comercial..."
+                      value={busquedaInventario}
+                      onChange={e => setBusquedaInventario(e.target.value)}
+                    />
+                    <select
+                      value={filtroComercialInv}
+                      onChange={e => setFiltroComercialInv(e.target.value)}
+                      style={{ width: '250px', flex: '0 0 auto' }}
+                    >
+                      <option value="">👤 Todos los Comerciales</option>
+                      {(inventarioBanos.comerciales_disponibles || []).map(com => (
+                        <option key={com} value={com}>
+                          {com.toUpperCase().includes('BAMOCOL') ? 'BAMOCOL (Venta Directa)' : com}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '10px', marginBottom: '12px', flexWrap: 'wrap' }}>
+                    <span className="chip good" style={{ fontSize: '13.5px', padding: '5px 12px', fontWeight: '700' }}>
+                      🚽 {totalBanosFiltrados} Baño(s) en Servicio
+                    </span>
+                    <span className="chip" style={{ fontSize: '13px', padding: '5px 12px' }}>
+                      🏗️ {obrasInventarioFiltradas.length} Obra(s) Activas
+                    </span>
+                    <span className="chip" style={{ fontSize: '13px', padding: '5px 12px' }}>
+                      🏢 {new Set(obrasInventarioFiltradas.map(o => o.cliente_nombre)).size} Cliente(s)
+                    </span>
+                  </div>
+
+                  <div>
+                    <table style={{ width: '100%', tableLayout: 'fixed', borderCollapse: 'collapse' }}>
+                      <thead>
+                        <tr>
+                          <th style={{ width: '25%' }}>Cliente / Pedido Obra</th>
+                          <th style={{ width: '13%', textAlign: 'center' }}>Baños Asignados</th>
+                          <th style={{ width: '19%' }}>Instalación / Últ. Aseo</th>
+                          <th style={{ width: '19%' }}>Ubicación Instalada</th>
+                          <th style={{ width: '14%' }}>Comercial Asignado</th>
+                          <th style={{ width: '10%', textAlign: 'right' }}>Acciones</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {obrasInventarioFiltradas.length === 0 ? (
+                          <tr>
+                            <td colSpan="6" className="muted small" style={{ textAlign: 'center', padding: '20px' }}>
+                              No se encontraron baños en servicio con los filtros seleccionados.
+                            </td>
+                          </tr>
+                        ) : (
+                          obrasInventarioFiltradas.map(obra => {
+                            const comRaw = obra.comercial_asignado || 'Sin asignar'
+                            const nombreComercialLimpio = comRaw.toUpperCase().includes('BAMOCOL')
+                              ? '🏢 BAMOCOL (Directo)'
+                              : comRaw
+
+                            return (
+                              <tr key={obra.clave_obra} style={{ verticalAlign: 'middle' }}>
+                                <td style={{ whiteSpace: 'normal', wordBreak: 'break-word', paddingRight: '10px' }}>
+                                  <div style={{ fontWeight: '700', fontSize: '13.5px', lineHeight: '1.3', color: '#F3F4F6' }}>
+                                    {obra.cliente_nombre}
                                   </div>
-                                  <div className="muted" style={{ whiteSpace: 'nowrap' }}>
-                                     <b>Últ. Aseo:</b> {obra.ultima_fecha}
+                                  <div className="mono muted small" style={{ marginTop: '4px', whiteSpace: 'nowrap' }}>
+                                    C.O. {obra.centro_operacion} · <b style={{ color: '#A7F3D0' }}>{obra.pedido_documento}</b>
                                   </div>
-                                  <div className="muted" style={{ fontSize: '11.5px', whiteSpace: 'nowrap' }}>
-                                     Ref: <b>{obra.ultima_rm}</b>
-                                  </div>
-                                  {obra.dias_sin_servicio > 10 && (
-                                    <div>
-                                      <span className="chip warn" style={{ fontSize: '10.5px', padding: '1px 7px', whiteSpace: 'nowrap' }}>
-                                        ⚠️ {obra.dias_sin_servicio} días sin aseo
-                                      </span>
+                                  {obra.telefono && obra.telefono !== 'No registrado' && (
+                                    <div className="muted small" style={{ marginTop: '2px', whiteSpace: 'nowrap' }}>
+                                      📞 {obra.telefono}
                                     </div>
                                   )}
-                                </div>
-                              </td>
+                                </td>
 
-                              {/* Columna 4: Ubicación Instalada */}
-                              <td style={{ whiteSpace: 'normal', wordBreak: 'break-word', paddingRight: '8px' }}>
-                                {obra.direccion ? (
-                                  <div style={{ fontSize: '13px', lineHeight: '1.35' }}>
-                                    📍 {obra.direccion}
+                                <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
+                                  <span
+                                    className="chip good"
+                                    style={{
+                                      fontSize: '13px',
+                                      fontWeight: '700',
+                                      padding: '5px 12px',
+                                      whiteSpace: 'nowrap'
+                                    }}
+                                  >
+                                    🚽 {obra.banos_activos} Baño(s)
+                                  </span>
+                                </td>
+
+                                <td className="mono small" style={{ whiteSpace: 'nowrap' }}>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
+                                    <div style={{ whiteSpace: 'nowrap' }}>
+                                      🟢 <b>Inicio:</b> {obra.fecha_instalacion}
+                                    </div>
+                                    <div className="muted" style={{ whiteSpace: 'nowrap' }}>
+                                      🧼 <b>Últ. Aseo:</b> {obra.ultima_fecha}
+                                    </div>
+                                    <div className="muted" style={{ fontSize: '11.5px', whiteSpace: 'nowrap' }}>
+                                      📄 Ref: <b>{obra.ultima_rm}</b>
+                                    </div>
+                                    {obra.dias_sin_servicio > 10 && (
+                                      <div>
+                                        <span className="chip warn" style={{ fontSize: '10.5px', padding: '1px 7px', whiteSpace: 'nowrap' }}>
+                                          ⚠️ {obra.dias_sin_servicio} días sin aseo
+                                        </span>
+                                      </div>
+                                    )}
                                   </div>
+                                </td>
+
+                                <td style={{ whiteSpace: 'normal', wordBreak: 'break-word', paddingRight: '8px' }}>
+                                  {obra.direccion ? (
+                                    <div style={{ fontSize: '13px', lineHeight: '1.35' }}>
+                                      📍 {obra.direccion}
+                                    </div>
+                                  ) : (
+                                    <div className="small" style={{ color: '#F59E0B', fontWeight: '600', lineHeight: '1.3' }}>
+                                      📍 Sin ubicación<br/>
+                                      <span className="muted" style={{ fontWeight: '400', fontSize: '11.5px' }}>(Asignar en orden)</span>
+                                    </div>
+                                  )}
+                                </td>
+
+                                <td style={{ whiteSpace: 'normal' }}>
+                                  <div
+                                    style={{
+                                      background: 'rgba(11, 93, 42, 0.35)',
+                                      border: '1px solid #1E462D',
+                                      borderRadius: '8px',
+                                      padding: '5px 9px',
+                                      fontSize: '11.5px',
+                                      fontWeight: '600',
+                                      lineHeight: '1.3',
+                                      color: '#D1FAE5',
+                                      display: 'inline-block'
+                                    }}
+                                  >
+                                    {nombreComercialLimpio}
+                                  </div>
+                                </td>
+
+                                <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                  {puedeEditarOperacion && (
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', alignItems: 'flex-end' }}>
+                                      <button
+                                        type="button"
+                                        className="btn sec sm"
+                                        onClick={() => programarMovimientoDesdeInventario(obra, 'Instalación de Baños')}
+                                        style={{ minHeight: '28px', width: '92px', padding: '0 8px', fontSize: '12px', color: '#86EFAC', borderColor: '#15803D' }}
+                                      >
+                                        🟢 + Instalar
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn sec sm"
+                                        onClick={() => programarMovimientoDesdeInventario(obra, 'Retiro de Baños')}
+                                        style={{ minHeight: '28px', width: '92px', padding: '0 8px', fontSize: '12px', color: '#FBBF24', borderColor: '#B45309' }}
+                                      >
+                                        🟠 - Retirar
+                                      </button>
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            )
+                          })
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* --- SUB-PESTAÑA 3: AUDITORÍA DE KITS EN REMISIONES CERRADAS --- */}
+              {subVistaInventario === 'auditoria' && (
+                <div className="card">
+                  <div className="row">
+                    <div>
+                      <div className="lbl">📊 Auditoría de Kits Entregados vs. Sobrantes en Camión (RMs Cerradas)</div>
+                      <span className="muted small">
+                        Compara los Kits despachados según Siesa contra los baños efectivamente aseados en la App.
+                      </span>
+                    </div>
+                    <span className="chip good">{resumenKits.length} Vehículo(s) Auditados</span>
+                  </div>
+                  <div style={{ overflowX: 'auto', marginTop: '8px' }}>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Placa Vehículo</th>
+                          <th>RMs Cerradas</th>
+                          <th>Kits Despachados (Siesa)</th>
+                          <th>Kits Entregados (Real)</th>
+                          <th>Papel Higiénico Gastado</th>
+                          <th>Químico Gastado</th>
+                          <th>Kits Sobrantes en Camión</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {resumenKits.length === 0 ? (
+                          <tr>
+                            <td colSpan="7" className="muted small" style={{ textAlign: 'center', padding: '20px' }}>
+                              Aún no hay remisiones cerradas para contabilizar gasto histórico de kits por vehículo.
+                            </td>
+                          </tr>
+                        ) : (
+                          resumenKits.map(item => (
+                            <tr key={item.vehiculo_placa}>
+                              <td className="mono" style={{ fontWeight: '700' }}>🚛 {limpiarPlaca(item.vehiculo_placa)}</td>
+                              <td className="mono">{item.remisiones_atendidas}</td>
+                              <td className="mono">{item.kits_programados} Kit(s)</td>
+                              <td className="mono"><b>{item.kits_entregados} Kit(s)</b></td>
+                              <td className="mono">{item.papel_higienico_unidades} Rollos</td>
+                              <td className="mono">{item.quimico_unidades} Unid.</td>
+                              <td>
+                                {item.kits_sobrantes_en_carro > 0 ? (
+                                  <span className="chip warn">⚠️ Sobran {item.kits_sobrantes_en_carro} Kit(s)</span>
                                 ) : (
-                                  <div className="small" style={{ color: '#F59E0B', fontWeight: '600', lineHeight: '1.3' }}>
-                                    📍 Sin ubicación<br/>
-                                    <span className="muted" style={{ fontWeight: '400', fontSize: '11.5px' }}>(Asignar en orden)</span>
-                                  </div>
-                                )}
-                              </td>
-
-                              {/* Columna 5: Comercial Asignado */}
-                              <td style={{ whiteSpace: 'normal' }}>
-                                <div
-                                  style={{
-                                    background: 'rgba(11, 93, 42, 0.35)',
-                                    border: '1px solid #1E462D',
-                                    borderRadius: '8px',
-                                    padding: '5px 9px',
-                                    fontSize: '11.5px',
-                                    fontWeight: '600',
-                                    lineHeight: '1.3',
-                                    color: '#D1FAE5',
-                                    display: 'inline-block'
-                                  }}
-                                >
-                                  {nombreComercialLimpio}
-                                </div>
-                              </td>
-
-                              {/* Columna 6: Botones de Acción */}
-                              <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                                {puedeEditarOperacion && (
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '5px', alignItems: 'flex-end' }}>
-                                    <button
-                                      type="button"
-                                      className="btn sec sm"
-                                      onClick={() => programarMovimientoDesdeInventario(obra, 'Instalación de Baños')}
-                                      style={{ minHeight: '28px', width: '92px', padding: '0 8px', fontSize: '12px', color: '#86EFAC', borderColor: '#15803D' }}
-                                    >
-                                        Instalar
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="btn sec sm"
-                                      onClick={() => programarMovimientoDesdeInventario(obra, 'Retiro de Baños')}
-                                      style={{ minHeight: '28px', width: '92px', padding: '0 8px', fontSize: '12px', color: '#FBBF24', borderColor: '#B45309' }}
-                                    >
-                                        Retirar
-                                    </button>
-                                  </div>
+                                  <span className="chip good">Al día (0 sobrantes)</span>
                                 )}
                               </td>
                             </tr>
-                          )
-                        })
-                      )}
-                    </tbody>
-                  </table>
+                          ))
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
-              </div>
-
-              {/* TABLA DE CONTROL DE KITS E INSUMOS POR VEHÍCULO */}
-              <div className="card">
-                <div className="row">
-                  <div className="lbl"> Control de Kits e Insumos por Vehículo (1 Kit = 2 Papeles + 1 Químico)</div>
-                  <span className="chip good">{resumenKits.length} Vehículo(s) con Movimientos</span>
-                </div>
-                <div style={{ overflowX: 'auto' }}>
-                  <table>
-                    <thead>
-                      <tr>
-                        <th>Placa Vehículo</th>
-                        <th>RMs Cerradas</th>
-                        <th>Kits Despachados (Siesa)</th>
-                        <th>Kits Entregados (Real)</th>
-                        <th>Papel Higiénico Gastado</th>
-                        <th>Químico Gastado</th>
-                        <th>Kits Sobrantes en Camión</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {resumenKits.length === 0 ? (
-                        <tr>
-                          <td colSpan="7" className="muted small" style={{ textAlign: 'center' }}>
-                            Aún no hay remisiones cerradas para contabilizar gasto de kits por vehículo.
-                          </td>
-                        </tr>
-                      ) : (
-                        resumenKits.map(item => (
-                          <tr key={item.vehiculo_placa}>
-                            <td className="mono" style={{ fontWeight: '700' }}>🚛 {item.vehiculo_placa}</td>
-                            <td className="mono">{item.remisiones_atendidas}</td>
-                            <td className="mono">{item.kits_programados} Kit(s)</td>
-                            <td className="mono"><b>{item.kits_entregados} Kit(s)</b></td>
-                            <td className="mono">{item.papel_higienico_unidades} Rollos</td>
-                            <td className="mono">{item.quimico_unidades} Unid.</td>
-                            <td>
-                              {item.kits_sobrantes_en_carro > 0 ? (
-                                <span className="chip warn">⚠️ Sobran {item.kits_sobrantes_en_carro} Kit(s)</span>
-                              ) : (
-                                <span className="chip good">Al día (0 sobrantes)</span>
-                              )}
-                            </td>
-                          </tr>
-                        ))
-                      )}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+              )}
 
             </div>
           )}
 
-          {/* ================= MÓDULO DE CLIENTES ================= */}
+          {/* ================= MÓDULO DE CLIENTES Y OBRAS INDEPENDIENTES POR PEDIDO ================= */}
           {vistaActual === 'clientes' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               {puedeEditarOperacion && (
@@ -1579,18 +1925,66 @@ function App() {
                   }}
                 >
                   <div className="lbl" style={{ color: clienteEditandoId ? '#A3E635' : undefined }}>
-                    {clienteEditandoId ? '✏️ Editando Cliente (Cruce exacto con Siesa)' : 'Registrar Nuevo Cliente'}
+                    {clienteEditandoId ? `✏️ Editando Cliente: ${nuevoCliente.nombre}` : 'Registrar Nuevo Cliente'}
                   </div>
                   <form onSubmit={manejarEnvioCliente} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                     <div className="grid2">
-                      <label className="field">Razón Social (Igual a Siesa) <input required value={nuevoCliente.nombre} onChange={e => setNuevoCliente({...nuevoCliente, nombre: e.target.value})} placeholder="Ej. CLARIOS ANDINA S.A.S" /></label>
+                      <label className="field">Razón Social (Igual a Siesa) <input required value={nuevoCliente.nombre} onChange={e => setNuevoCliente({...nuevoCliente, nombre: e.target.value})} placeholder="Ej. CONSORCIO AV CAÑASGORDAS" /></label>
                       <label className="field">NIT <input required value={nuevoCliente.nit} onChange={e => setNuevoCliente({...nuevoCliente, nit: e.target.value})} placeholder="Ej. 900.123.456-7" /></label>
                     </div>
                     <div className="grid2">
                       <label className="field">Correo(s) del Cliente (Permite varios separados por ;) <input required type="text" value={nuevoCliente.correo} onChange={e => setNuevoCliente({...nuevoCliente, correo: e.target.value})} placeholder="recepcion@cliente.com; facturacion@cliente.com" /></label>
                       <label className="field">Teléfono / Celular Tercero (Visible en App) <input value={nuevoCliente.telefono} onChange={e => setNuevoCliente({...nuevoCliente, telefono: e.target.value})} placeholder="Ej. 315 000 0000" /></label>
                     </div>
-                    <label className="field">Dirección Sede Principal (Opcional si maneja múltiples obras por Pedido) <input value={nuevoCliente.direccion} onChange={e => setNuevoCliente({...nuevoCliente, direccion: e.target.value})} placeholder="Dirección principal o fiscal" /></label>
+                    <label className="field">
+                      Dirección Sede Principal / Oficina (Déjala vacía si este cliente tiene múltiples obras con distinta dirección)
+                      <input value={nuevoCliente.direccion} onChange={e => setNuevoCliente({...nuevoCliente, direccion: e.target.value})} placeholder="Opcional: solo para clientes de una única sede fija" />
+                    </label>
+
+                    {/* SECCIÓN MULTI-OBRA: DIRECCIÓN INDEPENDIENTE POR CADA PEDIDO SIESA (PD-...) */}
+                    {clienteEditandoId && Object.keys(direccionesPorPedido).length > 0 && (
+                      <div
+                        style={{
+                          background: 'rgba(11, 93, 42, 0.22)',
+                          border: '1px solid #264030',
+                          borderRadius: '12px',
+                          padding: '12px 14px',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '8px'
+                        }}
+                      >
+                        <div className="lbl" style={{ color: '#A7F3D0', marginBottom: '2px' }}>
+                          🏗️ Obras / Pedidos Siesa de este Cliente (Cada Pedido guarda su Dirección Independiente)
+                        </div>
+                        <span className="muted small">
+                          Modifica aquí la dirección exclusiva de cada Pedido (<b>PD-...</b>) sin afectar las demás obras de <b>{nuevoCliente.nombre}</b>:
+                        </span>
+                        {Object.keys(direccionesPorPedido).map(pd => (
+                          <div key={pd} style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+                            <span className="chip good mono" style={{ minWidth: '130px', justifyContent: 'center', fontWeight: '700' }}>
+                              {pd}
+                            </span>
+                            <input
+                              type="text"
+                              placeholder={`Escribe la dirección exclusiva para la obra ${pd}...`}
+                              value={direccionesPorPedido[pd] || ''}
+                              onChange={e => setDireccionesPorPedido({ ...direccionesPorPedido, [pd]: e.target.value })}
+                              style={{ flex: 1, minWidth: '220px' }}
+                            />
+                            <button
+                              type="button"
+                              className="btn sec sm"
+                              disabled={guardandoPedidoId === pd}
+                              onClick={() => guardarDireccionDePedido(pd)}
+                              style={{ minHeight: '36px', padding: '0 12px', whiteSpace: 'nowrap', borderColor: '#58A618', color: '#A3E635' }}
+                            >
+                              {guardandoPedidoId === pd ? 'Guardando...' : `💾 Guardar ${pd}`}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     
                     <div className="banner info" style={{ display: 'block' }}><b>Asignación Comercial (Segundo destinatario del PDF)</b></div>
                     <div className="grid2">
@@ -1626,10 +2020,10 @@ function App() {
                     <table style={{ width: '100%', tableLayout: 'fixed' }}>
                       <thead>
                         <tr>
-                          <th style={{ width: '25%' }}>Razón Social</th>
-                          <th style={{ width: '16%' }}>Teléfono / Sede</th>
-                          <th style={{ width: '26%' }}>Correo Cliente</th>
-                          <th style={{ width: '21%' }}>Comercial Asignado</th>
+                          <th style={{ width: '24%' }}>Razón Social</th>
+                          <th style={{ width: '21%' }}>Teléfono / Obras (Pedidos)</th>
+                          <th style={{ width: '24%' }}>Correo Cliente</th>
+                          <th style={{ width: '20%' }}>Comercial Asignado</th>
                           <th style={{ width: '110px', textAlign: 'right' }}>Acción</th>
                         </tr>
                       </thead>
@@ -1641,50 +2035,74 @@ function App() {
                             </td>
                           </tr>
                         ) : (
-                          clientesFiltrados.map(cli => (
-                            <tr key={cli.id}>
-                              <td style={{ fontWeight: '500', whiteSpace: 'normal', wordBreak: 'break-word' }}>
-                                {cli.nombre}<br/>
-                                <span className="mono muted small">{cli.nit}</span>
-                              </td>
-                              <td style={{ whiteSpace: 'normal', wordBreak: 'break-word' }}>
-                                {cli.telefono || 'No registrado'}<br/>
-                                <span className="muted small">{cli.direccion || 'Por Pedido (Multi-Obra)'}</span>
-                              </td>
-                              <td style={{ whiteSpace: 'normal', wordBreak: 'break-all', fontSize: '13px' }}>
-                                {cli.correo}
-                              </td>
-                              <td style={{ whiteSpace: 'normal' }}>
-                                <span
-                                  className="chip"
-                                  style={{
-                                    whiteSpace: 'normal',
-                                    display: 'inline-block',
-                                    lineHeight: '1.25',
-                                    textAlign: 'left'
-                                  }}
-                                >
-                                  {cli.nombre_comercial || 'Sin asignar'}
-                                </span>
-                                {cli.correo_comercial && (
-                                  <div className="muted small" style={{ marginTop: '4px', wordBreak: 'break-all' }}>
-                                    📧 {cli.correo_comercial}
-                                  </div>
-                                )}
-                              </td>
-                              <td style={{ textAlign: 'right' }}>
-                                {puedeEditarOperacion && (
-                                  <button
-                                    className="btn sec sm"
-                                    style={{ minHeight: '32px', padding: '0 10px' }}
-                                    onClick={() => iniciarEdicionCliente(cli)}
+                          clientesFiltrados.map(cli => {
+                            const pedidosCli = obtenerResumenPedidosCliente(cli.nombre)
+                            return (
+                              <tr key={cli.id}>
+                                <td style={{ fontWeight: '500', whiteSpace: 'normal', wordBreak: 'break-word' }}>
+                                  {cli.nombre}<br/>
+                                  <span className="mono muted small">{cli.nit}</span>
+                                </td>
+                                <td style={{ whiteSpace: 'normal', wordBreak: 'break-word' }}>
+                                  <div>📞 {cli.telefono || 'No registrado'}</div>
+                                  {cli.direccion && (
+                                    <div className="muted small">🏢 Sede: {cli.direccion}</div>
+                                  )}
+                                  {pedidosCli.length > 0 ? (
+                                    <div className="small" style={{ marginTop: '4px', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                                      <span style={{ color: '#A7F3D0', fontWeight: '600' }}>
+                                        🏗️ {pedidosCli.length} Obra(s) / Pedido(s):
+                                      </span>
+                                      {pedidosCli.slice(0, 3).map(p => (
+                                        <span key={p.pedido} className="mono muted" style={{ fontSize: '11px' }}>
+                                          • <b>{p.pedido}:</b> {p.direccion || 'Sin dirección'}
+                                        </span>
+                                      ))}
+                                      {pedidosCli.length > 3 && (
+                                        <span className="muted" style={{ fontSize: '11px' }}>
+                                          (+{pedidosCli.length - 3} obra(s) más en Editar)
+                                        </span>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    !cli.direccion && <span className="muted small">Por Pedido (Multi-Obra)</span>
+                                  )}
+                                </td>
+                                <td style={{ whiteSpace: 'normal', wordBreak: 'break-all', fontSize: '13px' }}>
+                                  {cli.correo}
+                                </td>
+                                <td style={{ whiteSpace: 'normal' }}>
+                                  <span
+                                    className="chip"
+                                    style={{
+                                      whiteSpace: 'normal',
+                                      display: 'inline-block',
+                                      lineHeight: '1.25',
+                                      textAlign: 'left'
+                                    }}
                                   >
-                                    ✏️ Editar
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          ))
+                                    {cli.nombre_comercial || 'Sin asignar'}
+                                  </span>
+                                  {cli.correo_comercial && (
+                                    <div className="muted small" style={{ marginTop: '4px', wordBreak: 'break-all' }}>
+                                      📧 {cli.correo_comercial}
+                                    </div>
+                                  )}
+                                </td>
+                                <td style={{ textAlign: 'right' }}>
+                                  {puedeEditarOperacion && (
+                                    <button
+                                      className="btn sec sm"
+                                      style={{ minHeight: '32px', padding: '0 10px' }}
+                                      onClick={() => iniciarEdicionCliente(cli)}
+                                    >
+                                      ✏️ Editar
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            )
+                          })
                         )}
                       </tbody>
                     </table>
@@ -1701,7 +2119,7 @@ function App() {
                 <div className="lbl">Registrar Vehículo a la Flota</div>
                 <form onSubmit={manejarEnvioVehiculo} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
                   <div className="grid2">
-                    <label className="field">Placa <input required className="mono" value={nuevoVehiculo.placa} onChange={e => setNuevoVehiculo({...nuevoVehiculo, placa: e.target.value.toUpperCase()})} placeholder="VKK768" /></label>
+                    <label className="field">Placa (Sin guiones, ej: LFL503) <input required className="mono" value={nuevoVehiculo.placa} onChange={e => setNuevoVehiculo({...nuevoVehiculo, placa: limpiarPlaca(e.target.value)})} placeholder="LFL503" /></label>
                     <label className="field">Sucursal <select value={nuevoVehiculo.sucursal} onChange={e => setNuevoVehiculo({...nuevoVehiculo, sucursal: e.target.value})}><option value="CALI">001 - Cali</option><option value="BOGOTA">002 - Bogotá</option><option value="AGUACHICA">005/006 - Aguachica</option></select></label>
                   </div>
                   <div className="grid2">
@@ -1737,7 +2155,7 @@ function App() {
                   <tbody>
                     {vehiculos.map(v => (
                       <tr key={v.placa}>
-                        <td className="mono" style={{fontWeight: '600'}}>{v.placa}</td>
+                        <td className="mono" style={{fontWeight: '600'}}>{limpiarPlaca(v.placa)}</td>
                         <td><span className="muted small">{v.tipo} · {v.marca} {v.linea_vehiculo}</span></td>
                         <td className="mono small">{v.capacidad_desechos_m3} / {v.capacidad_agua_m3}</td>
                         <td><span className="chip good">{v.estado}</span></td>

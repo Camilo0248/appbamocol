@@ -2,7 +2,8 @@ from fastapi import FastAPI, Depends, BackgroundTasks, File, UploadFile, HTTPExc
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import Response, StreamingResponse, FileResponse
-from typing import List
+from typing import List, Dict
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, text
 from contextlib import asynccontextmanager
@@ -46,6 +47,14 @@ BASE_CONSECUTIVOS_CO = {
 }
 
 
+class ActualizarObrasClienteRequest(BaseModel):
+    direcciones_por_pedido: Dict[str, str]
+
+
+class ReprogramarSalidaRequest(BaseModel):
+    fecha_salida_ruta: str
+
+
 def normalizar_co(valor) -> str:
     if not valor:
         return "001"
@@ -54,6 +63,16 @@ def normalizar_co(valor) -> str:
     if not limpio:
         return "001"
     return limpio.zfill(3)
+
+
+def normalizar_placa(valor) -> str:
+    """Convierte 'LFL-503', 'lfl 503' o 'LFL.503' siempre en 'LFL503'."""
+    if not valor:
+        return ""
+    limpio = str(valor).strip().upper()
+    if limpio == "NAN":
+        return ""
+    return re.sub(r'[^A-Z0-9]', '', limpio)
 
 
 def normalizar_formato_rm(valor_rm) -> str:
@@ -78,7 +97,6 @@ def extraer_numero_rm(texto_rm: str) -> int:
 
 
 def limpiar_celular(valor) -> str:
-    """Limpia celulares traídos de Excel (quita el .0 de números flotantes y espacios)."""
     if valor is None:
         return ""
     texto = str(valor).strip()
@@ -89,8 +107,24 @@ def limpiar_celular(valor) -> str:
     return texto
 
 
+def limpiar_direccion_real(valor: str) -> str:
+    """Garantiza que textos de Kits o placeholders nunca se traten como una dirección física."""
+    if not valor:
+        return ""
+    txt = str(valor).strip()
+    upper = txt.upper()
+    if (
+        txt in ["Sin dirección", "En Campo", ""]
+        or "INSUMOS:" in upper
+        or "KIT(S)" in upper
+        or "PAPEL +" in upper
+        or "SOLO ASEO" in upper
+    ):
+        return ""
+    return txt
+
+
 def extraer_entero_seguro(fila, columnas_posibles, por_defecto=1) -> int:
-    """Busca un número válido en Cantidad o U.M. según cómo venga estructurado el Excel."""
     for col in columnas_posibles:
         if col in fila:
             val = str(fila.get(col, "")).strip()
@@ -103,7 +137,6 @@ def extraer_entero_seguro(fila, columnas_posibles, por_defecto=1) -> int:
 
 
 def obtener_columna_flexible(fila, nombres_posibles: List[str], default: str = "") -> str:
-    """Busca una columna ignorando mayúsculas/minúsculas o puntos finales."""
     mapa_columnas = {str(k).strip().lower().rstrip('.'): k for k in fila.index}
     for nombre in nombres_posibles:
         clave = nombre.strip().lower().rstrip('.')
@@ -145,7 +178,6 @@ def cifrar_password(password: str) -> str:
 
 
 def extraer_correos_validos(texto_correos: str) -> List[str]:
-    """Extrae todos los correos válidos aunque vengan separados por ';', '/', '-' o espacios en Siesa."""
     if not texto_correos:
         return []
     encontrados = re.findall(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+', str(texto_correos))
@@ -169,7 +201,6 @@ def normalizar_palabras_nombre(texto: str) -> set:
 
 
 def buscar_correo_comercial_inteligente(nombre_vendedor_siesa: str, usuarios_lista, db: Session = None) -> str:
-    """Cruza el comercial de Siesa con los Usuarios registrados aunque el orden de nombres/apellidos sea distinto."""
     if not nombre_vendedor_siesa or "BAMOCOL" in nombre_vendedor_siesa.upper():
         return ""
 
@@ -298,19 +329,31 @@ async def lifespan(app: FastAPI):
             db.commit()
 
         usuarios_actuales = db.query(models.Usuario).all()
-        clientes_existentes = db.query(models.Cliente).all()
-        for cli in clientes_existentes:
+        for cli in db.query(models.Cliente).all():
             if cli.nombre_comercial and not cli.correo_comercial:
                 correo_det = buscar_correo_comercial_inteligente(cli.nombre_comercial, usuarios_actuales, db)
                 if correo_det:
                     cli.correo_comercial = correo_det
+
+        # Normalizar placas existentes y limpiar textos de kits en remisiones.sitio
+        for o in db.query(models.Orden).all():
+            if o.vehiculo_placa:
+                o.vehiculo_placa = normalizar_placa(o.vehiculo_placa)
+        for r in db.query(models.Remision).all():
+            if r.vehiculo_placa:
+                r.vehiculo_placa = normalizar_placa(r.vehiculo_placa)
+            if r.sitio and ("INSUMOS:" in r.sitio.upper() or "KIT(S)" in r.sitio.upper() or r.sitio == "En Campo"):
+                r.sitio = ""
+        for v in db.query(models.Vehiculo).all():
+            if v.placa:
+                v.placa = normalizar_placa(v.placa)
         db.commit()
     finally:
         db.close()
     yield
 
 
-app = FastAPI(title="BAMOCOL - API Backend v2.6", lifespan=lifespan)
+app = FastAPI(title="BAMOCOL - API Backend v2.7", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -448,7 +491,6 @@ def eliminar_usuario(usuario_id: int, db: Session = Depends(get_db)):
 
 @app.post("/api/admin/reiniciar_piloto")
 def reiniciar_datos_piloto(db: Session = Depends(get_db)):
-    """Limpia únicamente las Órdenes y Remisiones de prueba piloto conservando Clientes, Vehículos y Usuarios."""
     try:
         db.query(models.Foto).delete()
         db.query(models.Firma).delete()
@@ -473,7 +515,7 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
         datos = await request.json()
         numero_rm = datos.get("numero_rm")
         cliente = datos.get("cliente", "Sin Cliente")
-        vehiculo_placa = (datos.get("vehiculo_placa") or "LFL553").strip().upper()
+        vehiculo_placa = normalizar_placa(datos.get("vehiculo_placa") or "LFL553")
         linea_servicio = datos.get("linea_servicio", "Aseo Sanitario")
         hora_final_str = datos.get("hora_final", "")
 
@@ -512,9 +554,6 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
         except Exception:
             pass
 
-        # Cálculo exacto de Kits de Insumo:
-        # - Aseo Sanitario e Instalación de Baños: 1 Kit (2 Papeles + 1 Químico) por baño atendido/instalado
-        # - Retiro de Baños y Aseo Industrial: 0 Kits
         kits_entregados = 0
         papel_gastado = 0
         quimico_gastado = 0
@@ -539,7 +578,6 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
             else:
                 observaciones_txt = f"Retiro de Baños | {unidades_ejecutadas} Unidad(es) retirada(s) | {resumen_insumos}"
         else:
-            # Aseo Sanitario o Instalación de Baños
             cant_prog = orden.cantidad_unidades if orden else 1
             kits_prog = orden.kits_programados if (orden and orden.kits_programados is not None) else cant_prog
             unidades_ejecutadas = int(datos.get("unidades_ejecutadas", cant_prog))
@@ -565,6 +603,15 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
             if correo_com:
                 cliente_db.correo_comercial = correo_com
 
+        # Sitio / Obra en el PDF: SOLO usa la dirección física real (o queda vacío "" si no hay dirección)
+        direccion_real_pdf = ""
+        if orden and orden.direccion:
+            direccion_real_pdf = limpiar_direccion_real(orden.direccion)
+        if not direccion_real_pdf:
+            direccion_real_pdf = limpiar_direccion_real(datos.get("direccion", ""))
+        if not direccion_real_pdf and cliente_db and cliente_db.direccion:
+            direccion_real_pdf = limpiar_direccion_real(cliente_db.direccion)
+
         remision_id = datos.get("id", f"{numero_rm}-{uuid.uuid4().hex[:6]}")
         nueva_remision = models.Remision(
             id=remision_id,
@@ -572,7 +619,7 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
             centro_operacion=co_actual,
             sucursal=datos.get("sucursal", "CALI"),
             cliente=cliente,
-            sitio=datos.get("sitio", ""),
+            sitio=direccion_real_pdf,  # Vacío si no se registró dirección; jamás muestra el texto de Kits
             contacto=datos.get("contacto", "Cliente en Campo"),
             vehiculo_placa=vehiculo_placa,
             conductores=conductores_str,
@@ -681,7 +728,6 @@ def listar_remisiones(db: Session = Depends(get_db)):
 
 @app.get("/api/inventario/kits_por_vehiculo")
 def resumen_kits_por_vehiculo(fecha_desde: str = "", fecha_hasta: str = "", db: Session = Depends(get_db)):
-    """Devuelve el gasto acumulado de Kits (2 Papeles + 1 Químico) agrupado por Placa de Vehículo."""
     remisiones = db.query(models.Remision).all()
     ordenes_dict = {o.numero_rm: o for o in db.query(models.Orden).all()}
     resumen = {}
@@ -693,7 +739,7 @@ def resumen_kits_por_vehiculo(fecha_desde: str = "", fecha_hasta: str = "", db: 
         if fecha_hasta and fecha_str > fecha_hasta:
             continue
 
-        placa = (r.vehiculo_placa or "SIN PLACA").strip().upper()
+        placa = normalizar_placa(r.vehiculo_placa) or "SIN PLACA"
         orden_orig = ordenes_dict.get(r.numero_rm)
         kits_prog = (orden_orig.kits_programados if (orden_orig and orden_orig.kits_programados is not None) else 0)
         kits_ent = getattr(r, "kits_entregados", 0) or 0
@@ -723,11 +769,6 @@ def resumen_kits_por_vehiculo(fecha_desde: str = "", fecha_hasta: str = "", db: 
 
 @app.get("/api/inventario/banos_en_servicio")
 def inventario_banos_en_servicio(co: str = "", comercial: str = "", db: Session = Depends(get_db)):
-    """
-    Calcula el inventario activo de baños portátiles por Obra / Pedido Siesa (PD-...)
-    incluyendo Cliente, Baños Asignados, Fecha de Instalación, Último Aseo,
-    Ubicación, Teléfono y Comercial Asignado.
-    """
     query = db.query(models.Orden).filter(models.Orden.estado != "Anulada")
     if co:
         query = query.filter(models.Orden.centro_operacion == normalizar_co(co))
@@ -744,13 +785,13 @@ def inventario_banos_en_servicio(co: str = "", comercial: str = "", db: Session 
 
         clave_obra = (o.pedido_documento or "").strip()
         if not clave_obra:
-            dir_limpia = (o.direccion or "").strip()
+            dir_limpia = limpiar_direccion_real(o.direccion)
             clave_obra = f"OBRA-{o.cliente_nombre}-{dir_limpia or 'PRINCIPAL'}"
 
         cli_obj = clientes_dict.get(o.cliente_nombre)
         comercial_nombre = (cli_obj.nombre_comercial if cli_obj and cli_obj.nombre_comercial else "Sin asignar").strip()
         telefono_cli = (cli_obj.telefono if cli_obj and cli_obj.telefono else "No registrado").strip()
-        dir_cli_default = (cli_obj.direccion if cli_obj and cli_obj.direccion else "").strip()
+        dir_cli_default = limpiar_direccion_real(cli_obj.direccion if cli_obj else "")
 
         if clave_obra not in obras_map:
             obras_map[clave_obra] = {
@@ -761,7 +802,7 @@ def inventario_banos_en_servicio(co: str = "", comercial: str = "", db: Session 
                 "cliente_nombre": o.cliente_nombre,
                 "telefono": telefono_cli,
                 "comercial_asignado": comercial_nombre,
-                "direccion": o.direccion or dir_cli_default,
+                "direccion": limpiar_direccion_real(o.direccion) or dir_cli_default,
                 "banos_activos": 0,
                 "fecha_instalacion": o.fecha or "Sin fecha",
                 "origen_instalacion": "Instalación directa" if linea == "Instalación de Baños" else "Registro Siesa",
@@ -773,10 +814,10 @@ def inventario_banos_en_servicio(co: str = "", comercial: str = "", db: Session 
 
         item = obras_map[clave_obra]
         item["ultima_orden_id"] = o.id
-        if o.direccion and o.direccion.strip() and o.direccion.strip() != "Sin dirección":
-            item["direccion"] = o.direccion.strip()
+        dir_orden_actual = limpiar_direccion_real(o.direccion)
+        if dir_orden_actual:
+            item["direccion"] = dir_orden_actual
 
-        # Si entra una orden explícita de Instalación y antes solo tenía fecha de Siesa, guarda la fecha de instalación
         if linea == "Instalación de Baños" and item["origen_instalacion"] != "Instalación directa" and o.fecha:
             item["fecha_instalacion"] = o.fecha
             item["origen_instalacion"] = "Instalación directa"
@@ -806,7 +847,6 @@ def inventario_banos_en_servicio(co: str = "", comercial: str = "", db: Session 
         if comercial and v["comercial_asignado"].lower() != comercial.strip().lower():
             continue
 
-        # Calcular días desde el último movimiento/aseo
         try:
             ult_dt = datetime.strptime(v["ultima_fecha"][:10], "%Y-%m-%d").date()
             v["dias_sin_servicio"] = max(0, (hoy_dt - ult_dt).days)
@@ -827,6 +867,61 @@ def inventario_banos_en_servicio(co: str = "", comercial: str = "", db: Session 
         "comerciales_disponibles": sorted(list(comerciales_unicos)),
         "detalle_obras": lista_obras
     }
+
+
+@app.get("/api/inventario/alistamiento_almacen")
+def obtener_alistamiento_almacen(fecha: str = "", co: str = "", db: Session = Depends(get_db)):
+    query = db.query(models.Orden).filter(models.Orden.estado == "Programada")
+    if co:
+        query = query.filter(models.Orden.centro_operacion == normalizar_co(co))
+    if fecha:
+        query = query.filter(models.Orden.fecha == fecha.strip())
+
+    ordenes_pendientes = query.order_by(models.Orden.fecha.asc(), models.Orden.vehiculo_placa.asc()).all()
+    agrupado = {}
+
+    for o in ordenes_pendientes:
+        linea = (o.linea_servicio or "Aseo Sanitario").strip()
+        if linea == "Aseo Industrial":
+            continue
+
+        placa_norm = normalizar_placa(o.vehiculo_placa) or "SIN PLACA ASIGNADA"
+        fecha_ord = (o.fecha or "Sin fecha").strip()
+        clave = f"{fecha_ord}_{placa_norm}"
+
+        if clave not in agrupado:
+            agrupado[clave] = {
+                "clave": clave,
+                "fecha": fecha_ord,
+                "vehiculo_placa": placa_norm,
+                "centro_operacion": o.centro_operacion or "001",
+                "conductores": o.conductores or "",
+                "total_remisiones": 0,
+                "total_banos_asignados": 0,
+                "total_kits_apartar": 0,
+                "papel_apartar_rollos": 0,
+                "quimico_apartar_unidades": 0,
+                "detalle_rms": []
+            }
+
+        item = agrupado[clave]
+        if o.conductores and not item["conductores"]:
+            item["conductores"] = o.conductores
+
+        cant_banos = max(0, int(o.cantidad_unidades or 0))
+        kits_ord = o.kits_programados if o.kits_programados is not None else (0 if linea == "Retiro de Baños" else cant_banos)
+
+        item["total_remisiones"] += 1
+        item["total_banos_asignados"] += cant_banos
+        item["total_kits_apartar"] += kits_ord
+        item["papel_apartar_rollos"] += (kits_ord * 2)
+        item["quimico_apartar_unidades"] += kits_ord
+        item["detalle_rms"].append(f"{o.numero_rm} ({cant_banos}B)")
+
+    lista_resultado = list(agrupado.values())
+    lista_resultado.sort(key=lambda x: (x["fecha"], x["vehiculo_placa"]))
+    return lista_resultado
+
 
 @app.get("/api/remisiones/exportar_excel")
 def exportar_excel_conciliacion(fecha_desde: str = "", fecha_hasta: str = "", db: Session = Depends(get_db)):
@@ -850,6 +945,7 @@ def exportar_excel_conciliacion(fecha_desde: str = "", fecha_hasta: str = "", db
         kits_gastados = getattr(r, "kits_entregados", 0) or 0
         papel_gastado = getattr(r, "papel_gastado", 0) or (kits_gastados * 2)
         quimico_gastado = getattr(r, "quimico_gastado", 0) or kits_gastados
+        dir_obra = limpiar_direccion_real(r.sitio) or (limpiar_direccion_real(orden_orig.direccion) if orden_orig else "")
 
         filas.append({
             "C.O.": co_str,
@@ -858,7 +954,8 @@ def exportar_excel_conciliacion(fecha_desde: str = "", fecha_hasta: str = "", db
             "Fecha/Hora Cierre": r.hora_final.strftime('%Y-%m-%d %H:%M') if r.hora_final else "",
             "Línea de Servicio": linea,
             "Cliente": r.cliente,
-            "Placa Vehículo": r.vehiculo_placa,
+            "Dirección / Obra": dir_obra,
+            "Placa Vehículo": normalizar_placa(r.vehiculo_placa),
             "Conductor(es)": r.conductores or "No registrado",
             "Auxiliar(es) Operativo(s)": r.auxiliares or "No registrado",
             "Baños Programados": unidades_prog,
@@ -958,6 +1055,55 @@ def actualizar_cliente(cliente_id: int, datos: schemas.ClienteCreate, db: Sessio
     db.refresh(cli)
     return cli
 
+@app.put("/api/pedidos/direccion")
+def actualizar_direccion_por_pedido(datos: dict, db: Session = Depends(get_db)):
+    """Actualiza la dirección independiente de un Pedido específico (PD-...) sin afectar las demás obras del mismo cliente."""
+    pedido_doc = (datos.get("pedido_documento") or "").strip()
+    cliente_nombre = (datos.get("cliente_nombre") or "").strip()
+    nueva_dir = (datos.get("direccion") or "").strip()
+
+    if not pedido_doc:
+        raise HTTPException(status_code=400, detail="Falta el número de Pedido documento.")
+
+    ordenes_pedido = db.query(models.Orden).filter(
+        models.Orden.pedido_documento == pedido_doc,
+        models.Orden.cliente_nombre == cliente_nombre
+    ).all()
+
+    for o in ordenes_pedido:
+        o.direccion = nueva_dir
+
+    db.commit()
+    return {"mensaje": f"Dirección de la obra {pedido_doc} actualizada en {len(ordenes_pedido)} remisión(es)."}
+
+
+@app.put("/api/clientes/{cliente_id}/obras_pedidos")
+def actualizar_direcciones_por_pedido_cliente(cliente_id: int, req: ActualizarObrasClienteRequest, db: Session = Depends(get_db)):
+    """
+    Permite que un cliente Multi-Obra (como CONSORCIO AV CAÑASGORDAS) guarde
+    una dirección independiente para cada uno de sus Pedidos Siesa (PD-...).
+    """
+    cli = db.query(models.Cliente).filter(models.Cliente.id == cliente_id).first()
+    if not cli:
+        raise HTTPException(status_code=404, detail="Cliente no encontrado")
+
+    pedidos_actualizados = 0
+    for pedido_doc, nueva_dir in req.direcciones_por_pedido.items():
+        pedido_limpio = (pedido_doc or "").strip()
+        dir_limpia = (nueva_dir or "").strip()
+        if not pedido_limpio:
+            continue
+        ordenes_pedido = db.query(models.Orden).filter(
+            models.Orden.cliente_nombre == cli.nombre,
+            models.Orden.pedido_documento == pedido_limpio
+        ).all()
+        for o in ordenes_pedido:
+            o.direccion = dir_limpia
+        pedidos_actualizados += 1
+
+    db.commit()
+    return {"mensaje": f"Se actualizaron las direcciones independientes de {pedidos_actualizados} Pedido(s) / Obra(s) para {cli.nombre}."}
+
 
 @app.get("/api/vehiculos", response_model=list[schemas.VehiculoResponse])
 def listar_vehiculos(db: Session = Depends(get_db)):
@@ -966,7 +1112,9 @@ def listar_vehiculos(db: Session = Depends(get_db)):
 
 @app.post("/api/vehiculos", response_model=schemas.VehiculoResponse)
 def crear_vehiculo(vehiculo: schemas.VehiculoCreate, db: Session = Depends(get_db)):
-    db_vehiculo = models.Vehiculo(**vehiculo.dict())
+    datos_v = vehiculo.dict()
+    datos_v["placa"] = normalizar_placa(datos_v.get("placa", ""))
+    db_vehiculo = models.Vehiculo(**datos_v)
     try:
         db.add(db_vehiculo)
         db.commit()
@@ -1010,6 +1158,8 @@ def crear_orden_manual(orden: schemas.OrdenCreate, db: Session = Depends(get_db)
         )
 
     datos_orden = orden.dict()
+    datos_orden["vehiculo_placa"] = normalizar_placa(datos_orden.get("vehiculo_placa", ""))
+    datos_orden["direccion"] = limpiar_direccion_real(datos_orden.get("direccion", ""))
     linea = datos_orden.get("linea_servicio", "Aseo Sanitario")
     if linea in ["Retiro de Baños", "Aseo Industrial"]:
         datos_orden["kits_programados"] = 0
@@ -1040,15 +1190,18 @@ def editar_orden_pendiente(orden_id: int, datos: schemas.OrdenCreate, db: Sessio
     if not orden:
         raise HTTPException(status_code=404, detail="Orden no encontrada")
 
-    direccion_limpia = (datos.direccion or "").strip()
+    direccion_limpia = limpiar_direccion_real(datos.direccion or "")
 
     orden.centro_operacion = normalizar_co(datos.centro_operacion)
-    orden.fecha = datos.fecha
+    # Nota: Respetamos la fecha contable original de Siesa si viene de un Pedido Siesa,
+    # o actualizamos si es manual / reprogramación explícita
+    if datos.fecha:
+        orden.fecha = datos.fecha
     orden.linea_servicio = datos.linea_servicio
     orden.cliente_nombre = datos.cliente_nombre
     orden.sitio = datos.sitio or ""
     orden.direccion = direccion_limpia
-    orden.vehiculo_placa = (datos.vehiculo_placa or "").strip().upper()
+    orden.vehiculo_placa = normalizar_placa(datos.vehiculo_placa or "")
     orden.conductores = (datos.conductores or "").strip()
     orden.auxiliares = (datos.auxiliares or "").strip()
     orden.cantidad_unidades = datos.cantidad_unidades
@@ -1058,6 +1211,7 @@ def editar_orden_pendiente(orden_id: int, datos: schemas.OrdenCreate, db: Sessio
     else:
         orden.kits_programados = datos.kits_programados if datos.kits_programados is not None else datos.cantidad_unidades
 
+    # Si tiene un Pedido Siesa (PD-...) específico, solo propaga la dirección a órdenes de ESE MISMO Pedido (nunca a otros pedidos del cliente)
     if orden.pedido_documento and direccion_limpia:
         otras_del_mismo_pedido = db.query(models.Orden).filter(
             models.Orden.pedido_documento == orden.pedido_documento,
@@ -1065,7 +1219,7 @@ def editar_orden_pendiente(orden_id: int, datos: schemas.OrdenCreate, db: Sessio
             models.Orden.estado == "Programada"
         ).all()
         for otra in otras_del_mismo_pedido:
-            if not otra.direccion or otra.direccion in ["Sin dirección", ""]:
+            if not limpiar_direccion_real(otra.direccion):
                 otra.direccion = direccion_limpia
 
     db.commit()
@@ -1082,7 +1236,6 @@ def anular_orden(orden_id: int, db: Session = Depends(get_db)):
     orden.estado = "Anulada"
     db.commit()
     return {"mensaje": f"Remisión {orden.numero_rm} (C.O. {orden.centro_operacion}) anulada. El consecutivo quedó quemado permanentemente."}
-
 
 @app.post("/api/ordenes/importar")
 async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depends(get_db)):
@@ -1101,6 +1254,7 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
             raise HTTPException(status_code=400, detail="El Excel no contiene la columna 'Nro documento' de Siesa.")
 
         ordenes_creadas = 0
+        ordenes_enriquecidas = 0
         clientes_nuevos = 0
         clientes_actualizados = 0
         numeros_rm_por_co_excel = {}
@@ -1119,8 +1273,19 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
             if num_entero > 0:
                 numeros_rm_por_co_excel.setdefault(co_fila, set()).add(num_entero)
 
+            # Extraer la nueva columna 'Desc. sucursal despacho' de Siesa
+            sucursal_despacho_siesa = obtener_columna_flexible(
+                primera_fila,
+                ["Desc. sucursal despacho", "DesC. Sucursal despacho", "Desc sucursal despacho", "Sucursal despacho desc"],
+                ""
+            ).strip()
+
             existe = db.query(models.Orden).filter(models.Orden.numero_rm == rm_str).first()
             if existe:
+                # Si la RM ya existía en el tablero pero no tenía dirección, le asigna la de 'Desc. sucursal despacho'
+                if sucursal_despacho_siesa and (not existe.direccion or existe.direccion.strip() in ["", "Sin dirección"]):
+                    existe.direccion = sucursal_despacho_siesa
+                    ordenes_enriquecidas += 1
                 continue
 
             fecha_limpia = obtener_columna_flexible(primera_fila, ["Fecha"], "")[:10]
@@ -1129,7 +1294,7 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
                 ["Razón social cliente despacho", "Razón social", "Razon social", "Cliente"],
                 "Sin Cliente"
             ).strip()
-            placa = obtener_columna_flexible(primera_fila, ["PLACA 1", "Placa", "PLACA"], "").strip().upper()
+            placa = normalizar_placa(obtener_columna_flexible(primera_fila, ["PLACA 1", "Placa", "PLACA"], ""))
             pedido_doc = obtener_columna_flexible(primera_fila, ["Pedido documento", "Pedido"], "").strip()
 
             celular_siesa = limpiar_celular(obtener_columna_flexible(
@@ -1199,7 +1364,11 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
                     if hubo_cambio:
                         clientes_actualizados += 1
 
-            direccion_obra_detectada = ""
+            # Jerarquía inteligente de Dirección de Obra por Pedido (PD-...):
+            # 1. Si el Pedido (PD-...) ya tuvo una dirección personalizada/editada en el panel, la conserva.
+            # 2. Si no, toma directamente 'Desc. sucursal despacho' del Excel de Siesa.
+            # 3. Como último respaldo, usa la dirección general del cliente.
+            direccion_obra_previa = ""
             if pedido_doc:
                 orden_previa_mismo_pedido = db.query(models.Orden).filter(
                     models.Orden.pedido_documento == pedido_doc,
@@ -1207,11 +1376,19 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
                     models.Orden.direccion != "Sin dirección"
                 ).order_by(models.Orden.id.desc()).first()
                 if orden_previa_mismo_pedido and orden_previa_mismo_pedido.direccion:
-                    direccion_obra_detectada = orden_previa_mismo_pedido.direccion.strip()
+                    direccion_obra_previa = orden_previa_mismo_pedido.direccion.strip()
 
-            direccion_final_orden = direccion_obra_detectada if direccion_obra_detectada else direccion_cliente
+            if direccion_obra_previa:
+                direccion_final_orden = direccion_obra_previa
+            elif sucursal_despacho_siesa:
+                direccion_final_orden = sucursal_despacho_siesa
+            else:
+                direccion_final_orden = direccion_cliente
 
-            col_desc = next((c for c in group.columns if "desc" in c.lower()), None)
+            col_desc = next((c for c in group.columns if "desc. item" in c.lower() or "desc item" in c.lower()), None)
+            if not col_desc:
+                col_desc = next((c for c in group.columns if "desc" in c.lower() and "sucursal" not in c.lower()), None)
+
             descripciones_todas = " ".join(group[col_desc].astype(str)).upper() if col_desc else ""
 
             es_industrial = "INDUSTRIAL" in descripciones_todas
@@ -1240,7 +1417,7 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
                 if "KIT" in desc_item or "INSUMO" in desc_item:
                     tiene_fila_kit = True
                     kits_insumos += cant_fila
-                elif "MENSUALIDAD" in desc_item or "USP" in desc_item or "RETIRO" in desc_item or "INSTALAC" in desc_item:
+                elif any(k in desc_item for k in ["MENSUALIDAD", "USP", "EVENTO", "ALQUILER", "ORINAL", "RETIRO", "INSTALAC"]):
                     banos_mensualidad += cant_fila
                 elif es_industrial:
                     detalles_industrial.append(f"{cant_fila} {um_fila} ({desc_item})")
@@ -1264,7 +1441,7 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
                 if kits_programados > 0:
                     sitio_resumen = f"Insumos: {kits_programados} Kit(s) ({kits_programados * 2} Papel + {kits_programados} Químico)"
                 else:
-                    sitio_resumen = "Solo Aseo / Mensualidad (Sin Kit de insumos en RM)"
+                    sitio_resumen = "Servicio sin Kit de insumos en RM"
 
             nueva_orden = models.Orden(
                 centro_operacion=co_fila,
@@ -1287,7 +1464,7 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
 
         db.commit()
 
-        # Auditoría inteligente de saltos en el consecutivo RM (verifica contra el Excel y contra la BD)
+        # Auditoría inteligente de saltos en el consecutivo RM
         alertas_huecos = []
         for co_eval, set_excel in numeros_rm_por_co_excel.items():
             if not set_excel:
@@ -1308,7 +1485,8 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
                     f"⚠️ C.O. {co_eval}: Faltan {len(faltantes)} consecutivo(s) entre RM-{min_excel:08d} y RM-{max_excel:08d} que no están ni en este Excel ni en el sistema ({muestra}{extra})."
                 )
 
-        mensaje_base = f"Se importaron {ordenes_creadas} remisiones de Siesa ({clientes_nuevos} clientes nuevos y {clientes_actualizados} actualizados)."
+        nota_enriq = f", {ordenes_enriquecidas} órdenes existentes actualizadas con dirección de sucursal" if ordenes_enriquecidas > 0 else ""
+        mensaje_base = f"Se importaron {ordenes_creadas} remisiones con su ubicación de 'Desc. sucursal despacho' ({clientes_nuevos} clientes nuevos y {clientes_actualizados} actualizados{nota_enriq})."
         if alertas_huecos:
             mensaje_base += "\n\n" + "\n".join(alertas_huecos)
 
@@ -1320,19 +1498,33 @@ async def importar_excel_siesa(file: UploadFile = File(...), db: Session = Depen
         db.rollback()
         raise HTTPException(status_code=400, detail=f"Error leyendo el Excel: {str(e)}")
 
-
 @app.get("/api/rutas/{placa}")
-def descargar_ruta_conductor(placa: str, db: Session = Depends(get_db)):
-    rutas = db.query(models.Orden).filter(
-        models.Orden.vehiculo_placa == placa.strip().upper(),
+def descargar_ruta_conductor(placa: str, fecha: str = "", db: Session = Depends(get_db)):
+    placa_buscada = normalizar_placa(placa)
+    ordenes_programadas = db.query(models.Orden).filter(
         models.Orden.estado == "Programada"
     ).all()
 
+    rutas_placa = [o for o in ordenes_programadas if normalizar_placa(o.vehiculo_placa) == placa_buscada]
+
+    # Filtrar únicamente la ruta del día activo para no mezclar días anteriores ni futuros en el celular
+    hoy_str = datetime.now().strftime("%Y-%m-%d")
+    fecha_objetivo = fecha.strip() if fecha.strip() else hoy_str
+
+    rutas_dia = [o for o in rutas_placa if (o.fecha or "") == fecha_objetivo]
+
+    # Si hoy ya no tiene pendientes pero solo tiene cargada la ruta de una única fecha próxima, toma esa fecha activa
+    if not rutas_dia and not fecha.strip() and rutas_placa:
+        fechas_futuras = sorted(list(set(o.fecha for o in rutas_placa if (o.fecha or "") >= hoy_str)))
+        if fechas_futuras:
+            fecha_objetivo = fechas_futuras[0]
+            rutas_dia = [o for o in rutas_placa if (o.fecha or "") == fecha_objetivo]
+
     resultados = []
-    for r in rutas:
+    for r in rutas_dia:
         cliente = db.query(models.Cliente).filter(models.Cliente.nombre == r.cliente_nombre).first()
         telefono = cliente.telefono if cliente and cliente.telefono else "No registrado"
-        direccion = r.direccion if r.direccion else (cliente.direccion if cliente and cliente.direccion else "Sin dirección")
+        direccion = r.direccion if r.direccion else (cliente.direccion if cliente and cliente.direccion else "")
         kits_prog = r.kits_programados if r.kits_programados is not None else r.cantidad_unidades
         linea_actual = r.linea_servicio if r.linea_servicio else "Aseo Sanitario"
 
@@ -1345,9 +1537,10 @@ def descargar_ruta_conductor(placa: str, db: Session = Depends(get_db)):
         resultados.append({
             "centro_operacion": r.centro_operacion or "001",
             "numero_rm": r.numero_rm,
+            "fecha": r.fecha or fecha_objetivo,
             "cliente_nombre": r.cliente_nombre,
             "sitio": sitio_txt,
-            "direccion": direccion,
+            "direccion": direccion if direccion else "Sin dirección",
             "estado": r.estado,
             "cantidad_unidades": r.cantidad_unidades,
             "kits_programados": kits_prog,
@@ -1359,7 +1552,7 @@ def descargar_ruta_conductor(placa: str, db: Session = Depends(get_db)):
     return resultados
 
 
-# ==================== SERVIDOR UNIFICADO DEL PANEL WEB (ACCESO DESDE CUALQUIER RED) ====================
+# ==================== SERVIDOR UNIFICADO DEL PANEL WEB ====================
 
 DIST_DIR = os.path.join(os.path.dirname(__file__), "bamocol-web", "dist")
 if os.path.exists(os.path.join(DIST_DIR, "assets")):
