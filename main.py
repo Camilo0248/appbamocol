@@ -66,13 +66,14 @@ def normalizar_co(valor) -> str:
 
 
 def normalizar_placa(valor) -> str:
-    """Convierte 'LFL-503', 'lfl 503' o 'LFL.503' siempre en 'LFL503'."""
     if not valor:
         return ""
     limpio = str(valor).strip().upper()
     if limpio == "NAN":
         return ""
-    return re.sub(r'[^A-Z0-9]', '', limpio)
+    limpio = re.sub(r'[^A-Z0-9]', '', limpio)
+    m = re.search(r'([A-Z]{3}[0-9]{2}[0-9A-Z])$', limpio)
+    return m.group(1) if m else limpio
 
 
 def normalizar_formato_rm(valor_rm) -> str:
@@ -488,6 +489,151 @@ def eliminar_usuario(usuario_id: int, db: Session = Depends(get_db)):
     db.commit()
     return {"mensaje": "Usuario eliminado correctamente."}
 
+@app.put("/api/usuarios/{usuario_id}", response_model=schemas.UsuarioResponse)
+def actualizar_usuario(usuario_id: int, datos: dict, db: Session = Depends(get_db)):
+    u = db.query(models.Usuario).filter(models.Usuario.id == usuario_id).first()
+    if not u:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado.")
+
+    nuevo_username = (datos.get("username") or u.username).strip().lower()
+    nuevo_correo = (datos.get("correo") or u.correo).strip().lower()
+    nuevo_nombre = (datos.get("nombre_completo") or u.nombre_completo).strip()
+    nuevo_rol = (datos.get("rol") or u.rol).strip().upper()
+    nueva_pass = (datos.get("password") or "").strip()
+
+    # Verificar que el username o correo no estén ocupados por otro ID distinto
+    duplicado = db.query(models.Usuario).filter(
+        models.Usuario.id != usuario_id,
+        or_(
+            models.Usuario.username.ilike(nuevo_username),
+            models.Usuario.correo.ilike(nuevo_correo)
+        )
+    ).first()
+    if duplicado:
+        raise HTTPException(status_code=400, detail="Ese nombre de usuario o correo ya pertenece a otra cuenta.")
+
+    if u.username == "admin" and nuevo_rol != "ADMIN":
+        raise HTTPException(status_code=400, detail="La cuenta principal @admin debe conservar siempre el rol ADMIN.")
+
+    u.username = nuevo_username if u.username != "admin" else "admin"
+    u.nombre_completo = nuevo_nombre
+    u.correo = nuevo_correo
+    u.rol = nuevo_rol
+    if nueva_pass:
+        u.password_hash = cifrar_password(nueva_pass)
+
+    db.commit()
+    db.refresh(u)
+
+    # Re-vincular automáticamente clientes cuyo comercial coincida con este usuario actualizado
+    usuarios_todos = db.query(models.Usuario).all()
+    for cli in db.query(models.Cliente).all():
+        if cli.nombre_comercial:
+            correo_det = buscar_correo_comercial_inteligente(cli.nombre_comercial, usuarios_todos, db)
+            if correo_det:
+                cli.correo_comercial = correo_det
+    db.commit()
+
+    return u
+
+
+@app.put("/api/vehiculos/{placa_original}", response_model=schemas.VehiculoResponse)
+def actualizar_vehiculo(placa_original: str, datos: dict, db: Session = Depends(get_db)):
+    placa_busq = normalizar_placa(placa_original)
+    veh = db.query(models.Vehiculo).filter(models.Vehiculo.placa == placa_busq).first()
+    if not veh:
+        raise HTTPException(status_code=404, detail="Vehículo no encontrado.")
+
+    nueva_placa = normalizar_placa(datos.get("placa") or veh.placa)
+    if not nueva_placa:
+        raise HTTPException(status_code=400, detail="La placa no puede estar vacía.")
+
+    if nueva_placa != placa_busq:
+        existe_otra = db.query(models.Vehiculo).filter(models.Vehiculo.placa == nueva_placa).first()
+        if existe_otra:
+            raise HTTPException(status_code=400, detail=f"La placa {nueva_placa} ya está registrada en otro vehículo.")
+        # Actualizar órdenes pendientes que tuvieran la placa anterior
+        ordenes_placa = db.query(models.Orden).filter(models.Orden.vehiculo_placa == placa_busq).all()
+        for o in ordenes_placa:
+            o.vehiculo_placa = nueva_placa
+        veh.placa = nueva_placa
+
+    veh.sucursal = (datos.get("sucursal") or veh.sucursal or "CALI").strip()
+    veh.marca = (datos.get("marca") or "").strip()
+    veh.linea_vehiculo = (datos.get("linea_vehiculo") or "").strip()
+    veh.tipo = (datos.get("tipo") or "Bañero").strip()
+    veh.capacidad_desechos_m3 = float(datos.get("capacidad_desechos_m3") or 0)
+    veh.capacidad_agua_m3 = float(datos.get("capacidad_agua_m3") or 0)
+    veh.estado = (datos.get("estado") or veh.estado or "Activo").strip()
+
+    db.commit()
+    db.refresh(veh)
+    return veh
+
+
+@app.get("/api/admin/backup_db")
+def descargar_backup_base_datos():
+    """Permite al Administrador descargar una copia de seguridad inmediata de bamocol_orm.db."""
+    ruta_db = "bamocol_orm.db"
+    if not os.path.exists(ruta_db):
+        raise HTTPException(status_code=404, detail="No se encontró el archivo de base de datos.")
+    fecha_hoy = datetime.now().strftime("%Y-%m-%d_%H%M")
+    return FileResponse(
+        ruta_db,
+        media_type="application/octet-stream",
+        filename=f"Backup_BAMOCOL_{fecha_hoy}.db"
+    )
+
+@app.get("/api/admin/backup_pdfs")
+def descargar_backup_pdfs_por_mes(mes: str = "", db: Session = Depends(get_db)):
+    import zipfile
+    import shutil
+
+    mes_limpio = mes.strip() if mes and mes.strip() else datetime.now().strftime("%Y-%m")
+    if not re.match(r"^\d{4}-\d{2}$", mes_limpio):
+        raise HTTPException(status_code=400, detail="Formato de mes inválido. Use YYYY-MM.")
+
+    carpeta_mes = os.path.join("uploads", "pdfs", mes_limpio)
+    os.makedirs(carpeta_mes, exist_ok=True)
+
+    remisiones_todas = db.query(models.Remision).all()
+    archivos_para_zip = []
+
+    for r in remisiones_todas:
+        if not r.hora_final or not r.pdf_url:
+            continue
+        if r.hora_final.strftime("%Y-%m") == mes_limpio and os.path.exists(r.pdf_url):
+            nombre_pdf = os.path.basename(r.pdf_url)
+            ruta_en_mes = os.path.join(carpeta_mes, nombre_pdf)
+            if not os.path.exists(ruta_en_mes):
+                try:
+                    shutil.copy2(r.pdf_url, ruta_en_mes)
+                except Exception:
+                    pass
+            archivos_para_zip.append((r.pdf_url, nombre_pdf))
+
+    if not archivos_para_zip:
+        for nombre_f in os.listdir(carpeta_mes):
+            if nombre_f.lower().endswith(".pdf"):
+                archivos_para_zip.append((os.path.join(carpeta_mes, nombre_f), nombre_f))
+
+    if not archivos_para_zip:
+        raise HTTPException(status_code=404, detail=f"No hay archivos PDF registrados en el mes {mes_limpio}.")
+
+    memoria_zip = io.BytesIO()
+    agregados = set()
+    with zipfile.ZipFile(memoria_zip, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for ruta_origen, nombre_archivo in archivos_para_zip:
+            if nombre_archivo not in agregados and os.path.exists(ruta_origen):
+                zf.write(ruta_origen, arcname=f"{mes_limpio}/{nombre_archivo}")
+                agregados.add(nombre_archivo)
+
+    memoria_zip.seek(0)
+    headers = {
+        "Content-Disposition": f'attachment; filename="Backup_PDFs_BAMOCOL_{mes_limpio}.zip"'
+    }
+    return StreamingResponse(memoria_zip, media_type="application/zip", headers=headers)
+
 
 @app.post("/api/admin/reiniciar_piloto")
 def reiniciar_datos_piloto(db: Session = Depends(get_db)):
@@ -689,6 +835,14 @@ async def recibir_remision_completa(request: Request, background_tasks: Backgrou
 
         ruta_pdf_generado = pdf_generator.crear_pdf_remision(nueva_remision, linea_servicio)
         nueva_remision.pdf_url = ruta_pdf_generado
+
+        carpeta_mes = os.path.join("uploads", "pdfs", h_final.strftime("%Y-%m"))
+        os.makedirs(carpeta_mes, exist_ok=True)
+        destino_mes = os.path.join(carpeta_mes, os.path.basename(ruta_pdf_generado))
+        if os.path.exists(ruta_pdf_generado) and not os.path.exists(destino_mes):
+            import shutil
+            shutil.copy2(ruta_pdf_generado, destino_mes)
+        
 
         for ruta_temp in archivos_temporales:
             if ruta_temp and os.path.exists(ruta_temp):
